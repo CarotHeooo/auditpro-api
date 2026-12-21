@@ -1,0 +1,16 @@
+name = "auditpro-api"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+ALLOWED_ORIGIN = "https://carotheooo.github.io"
+# KHÔNG ghi AUTH_TOKEN ở đây! Đặt bằng lệnh: npx wrangler secret put AUTH_TOKEN
+
+[[d1_databases]]
+binding = "DB"
+database_name = "auditpro-db"
+database_id = "THAY_BANG_DATABASE_ID_SAU_KHI_TAO"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "auditpro-files"
