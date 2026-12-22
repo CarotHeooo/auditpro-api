@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.1.0 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.3.0 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -240,7 +240,7 @@ async function readJson(request, maxBytes) {
 
 const ALLOWED_UPLOAD_EXTS = new Set([
   '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif',
-  '.xlsx', '.xls', '.csv', '.xml', '.docx', '.txt'
+  '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'
 ]);
 const ALLOWED_UPLOAD_MIMES = new Set([
   'application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif',
@@ -248,6 +248,7 @@ const ALLOWED_UPLOAD_MIMES = new Set([
   'application/vnd.ms-excel', 'text/csv', 'application/csv',
   'application/xml', 'text/xml',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/msword', 'application/json',
   'text/plain', 'application/octet-stream'
 ]);
 function verifyUploadBytes(name, contentType, bin) {
@@ -272,7 +273,7 @@ function verifyUploadBytes(name, contentType, bin) {
   if (ext === '.gif' && !(startsWith([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || startsWith([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]))) return { ok: false, error: 'File GIF không đúng magic bytes.' };
   if (ext === '.webp' && !(startsWith([0x52, 0x49, 0x46, 0x46]) && head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50)) return { ok: false, error: 'File WebP không đúng magic bytes.' };
   if ((ext === '.xlsx' || ext === '.docx') && !startsWith([0x50, 0x4b, 0x03, 0x04])) return { ok: false, error: 'File Office (.xlsx/.docx) không đúng chữ ký ZIP.' };
-  if (ext === '.xls' && !startsWith([0xd0, 0xcf, 0x11, 0xe0])) return { ok: false, error: 'File .xls không đúng chữ ký OLE2.' };
+  if ((ext === '.xls' || ext === '.doc') && !startsWith([0xd0, 0xcf, 0x11, 0xe0])) return { ok: false, error: 'File Office cũ (.xls/.doc) không đúng chữ ký OLE2.' };
   return { ok: true, ext, contentType: ct };
 }
 
@@ -621,14 +622,15 @@ async function createSnapshotBackup(env, account, note) {
   const serialized = JSON.stringify(dataObj);
   const checksum = await sha256Hex(serialized);
   const now = nowISO();
-  const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}`;
+  const truncated = (res.results || []).length >= 10000;
+  const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
   const r2Key = `backups/${account.id}/${id}.json`;
   await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
   await env.DB.prepare(
     'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(id, account.id, 4, checksum, recordCount, r2Key, String(note || 'Tạo từ Telegram').slice(0, 200), now).run();
-  await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi`);
-  return { id, recordCount, created_at: now, checksum_sha256: checksum };
+  await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi${truncated ? ' (cắt tại giới hạn 10.000)' : ''}`);
+  return { id, recordCount, truncated, created_at: now, checksum_sha256: checksum };
 }
 async function handleTelegramFile(env, account, msg, chatId) {
   const doc = msg.document || null;
@@ -637,8 +639,8 @@ async function handleTelegramFile(env, account, msg, chatId) {
   const fileId = doc ? doc.file_id : (photo ? photo.file_id : '');
   if (!fileId) return false;
   const fileSize = Number((doc && doc.file_size) || (photo && photo.file_size) || 0);
-  if (fileSize > 20 * 1024 * 1024) {
-    await sendTelegramTo(env, chatId, '❌ File trên 20MB, bot không tải trực tiếp được. Hãy tải bằng app.');
+  if (fileSize > MAX_UPLOAD_BYTES) {
+    await sendTelegramTo(env, chatId, '❌ File vượt giới hạn 10 MB. Hãy nén nhỏ hoặc tải file dưới 10 MB.');
     return true;
   }
   const info = await tgApi(env, 'getFile', { file_id: fileId });
@@ -655,9 +657,14 @@ async function handleTelegramFile(env, account, msg, chatId) {
   const rawName = (doc && doc.file_name) || caption || 'bang-chung-telegram.jpg';
   let safeName = safeFileName(rawName);
   if (photo && !/\.[a-z0-9]+$/i.test(safeName)) safeName += '.jpg';
-  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
   const contentType = (doc && doc.mime_type) || 'image/jpeg';
-  await env.FILES.put(key, buf, { httpMetadata: { contentType } });
+  const tgCheck = verifyUploadBytes(safeName, contentType, new Uint8Array(buf));
+  if (!tgCheck.ok) {
+    await sendTelegramTo(env, chatId, '❌ File bị từ chối: ' + esc(tgCheck.error));
+    return true;
+  }
+  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
+  await env.FILES.put(key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
   const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
   await createRecord(env, account, 'documents', {
     id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
@@ -671,9 +678,11 @@ async function handleTelegramFile(env, account, msg, chatId) {
 }
 async function setupTelegram(env, account, chatId, chatType, origin) {
   const lines = ['⚙️ <b>Thiết lập bot</b>'];
-  const payload = { url: `${origin}/telegram/webhook`, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false };
   const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-  if (secret) payload.secret_token = secret;
+  if (!secret) {
+    return { text: '❌ Thiếu biến bí mật TELEGRAM_WEBHOOK_SECRET trên Cloudflare. Không cài webhook để tránh tự khóa bot (503).', keyboard: mainKeyboard(env, chatType, account) };
+  }
+  const payload = { url: `${origin}/telegram/webhook`, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false, secret_token: secret };
   const hook = await tgApi(env, 'setWebhook', payload);
   lines.push(`${hook.ok ? '✅' : '❌'} Webhook nhận lệnh và nút bấm`);
   if (!chatType || chatType === 'private') {
@@ -742,6 +751,18 @@ async function routeTelegramCallback(env, account, data, chatType) {
   }
   return menuScreen(env, chatType, account);
 }
+const _recentTgUpdates = new Set();
+function isDuplicateTgUpdate(updateId) {
+  if (updateId === undefined || updateId === null) return false;
+  const k = String(updateId);
+  if (_recentTgUpdates.has(k)) return true;
+  _recentTgUpdates.add(k);
+  if (_recentTgUpdates.size > 500) {
+    const first = _recentTgUpdates.values().next().value;
+    _recentTgUpdates.delete(first);
+  }
+  return false;
+}
 async function handleTelegram(request, env) {
   await ensureSchema(env);
   const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
@@ -750,6 +771,7 @@ async function handleTelegram(request, env) {
   if (!timingSafeEqualStr(got, secret)) return new Response('Forbidden', { status: 403 });
   let update;
   try { update = await request.json(); } catch { return new Response('OK'); }
+  if (update && isDuplicateTgUpdate(update.update_id)) return new Response('OK');
   const origin = new URL(request.url).origin;
 
   if (update.callback_query) {
@@ -867,6 +889,10 @@ async function handleTelegram(request, env) {
       return new Response('OK');
     }
 
+    if (chatType !== 'private' || (account.telegram_user_id && msg.from && String(msg.from.id) !== String(account.telegram_user_id))) {
+      await sendTelegramTo(env, chatId, '⛔ Tài khoản Telegram không khớp người liên kết hoặc không phải chat riêng.');
+      return new Response('OK');
+    }
     if (msg.photo || msg.document) {
       await handleTelegramFile(env, account, msg, chatId);
       return new Response('OK');
@@ -1048,7 +1074,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.0.1', stores: 13,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.0', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1058,7 +1084,7 @@ export default {
 
     const cl = Number(request.headers.get('Content-Length') || 0);
     if (cl > MAX_BODY_BYTES) {
-      return jsonResp({ error: 'Payload vượt quá giới hạn 25MB.' }, 413, request, env);
+      return jsonResp({ error: 'Payload vượt quá giới hạn 16 MB.' }, 413, request, env);
     }
 
     try {
@@ -1199,10 +1225,10 @@ export default {
         if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới cài webhook.' }, 403, request, env);
         const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
         if (!token) return jsonResp({ error: 'Thiếu TELEGRAM_BOT_TOKEN.' }, 400, request, env);
-        const webhookUrl = `${url.origin}/telegram/webhook`;
-        const payload = { url: webhookUrl, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false };
         const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-        if (secret) payload.secret_token = secret;
+        if (!secret) return jsonResp({ error: 'Thiếu TELEGRAM_WEBHOOK_SECRET trên Cloudflare — không cài webhook để tránh tự khóa (503).' }, 400, request, env);
+        const webhookUrl = `${url.origin}/telegram/webhook`;
+        const payload = { url: webhookUrl, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false, secret_token: secret };
         const data = await tgApi(env, 'setWebhook', payload);
         return jsonResp({ ok: Boolean(data.ok), webhook: webhookUrl, telegram: data }, data.ok ? 200 : 502, request, env);
       }
@@ -1273,7 +1299,7 @@ export default {
         const body = await readJson(request, MAX_JSON_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'Gói đồng bộ vượt giới hạn 5 MB.' }, 413, request, env);
         const items = body && Array.isArray(body.items) ? body.items : [];
-        if (!items.length) return jsonResp({ ok: true, upserted: 0, server_time: nowISO() }, 200, request, env);
+        if (!items.length) return jsonResp({ ok: true, upserted: 0, conflicts: [], server_time: nowISO() }, 200, request, env);
         if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
         const now = nowISO(); const stmts = []; const conflicts = [];
         for (const it of items) {
