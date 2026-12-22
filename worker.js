@@ -582,8 +582,10 @@ async function createNoteScreen(env, account, text) {
   const clean = String(text || '').trim().slice(0, 1000);
   if (!clean) return { text: '📝 Gõ /ghichu kèm nội dung cần lưu.', keyboard: { inline_keyboard: [menuRow()] } };
   const now = nowISO(); const id = `tgn_${Date.now()}_${randomToken(4)}`;
+  const noteHash = await sha256Hex(`${id}|${now}|${clean}`);
   await createRecord(env, account, 'logs', {
-    id, title: shortText(clean, 120), content: clean, noi_dung: clean,
+    id, time: now, action: 'Ghi chú Telegram', detail: clean, hash: noteHash.slice(0, 16),
+    title: shortText(clean, 120), content: clean, noi_dung: clean,
     source: 'telegram', created_at: now, updated_at: now,
   }, '');
   await writeLog(env, account.id, 'telegram_create_note', clean);
@@ -938,7 +940,18 @@ async function handleTelegram(request, env) {
 
 // ---------- Auth / Admin ----------
 async function handleBootstrap(request, env) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const bootKey = await sha256Hex(`bootstrap|${ip}`);
+  const bootSince = new Date(Date.now() - 15 * 60000).toISOString();
+  const bootFails = await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+  ).bind(bootKey, bootSince).first();
+  if (bootFails && Number(bootFails.c) >= 10) {
+    return jsonResp({ error: 'Thử bootstrap quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
+  }
   if (!isAuthToken(request, env)) {
+    await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)')
+      .bind(bootKey, nowISO()).run();
     return jsonResp({ error: 'Sai AUTH_TOKEN. Chỉ dùng AUTH_TOKEN một lần để tạo admin đầu tiên.' }, 401, request, env);
   }
   const body = await readJson(request) || {};
@@ -978,7 +991,10 @@ async function handleLogin(request, env) {
   const account = validUsername(username)
     ? await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first()
     : null;
-  const ok = account ? await verifyPassword(password, account) : false;
+  const DUMMY_SALT_B64 = 'AAAAAAAAAAAAAAAAAAAAAA==';
+  const ok = account
+    ? await verifyPassword(password, account)
+    : (await hashPassword(password || 'dummy', DUMMY_SALT_B64, PBKDF2_ITERATIONS), false);
   await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, ?)')
     .bind(attemptKey, nowISO(), ok ? 1 : 0).run();
   if (!ok) return jsonResp({ error: 'Sai tên đăng nhập hoặc mật khẩu.' }, 401, request, env);
@@ -1053,6 +1069,14 @@ async function handleAdminUsers(request, env, account, path) {
     if (target.id === account.id && disabled) {
       return jsonResp({ error: 'Không tự khóa tài khoản admin đang đăng nhập.' }, 400, request, env);
     }
+    if (disabled && target.role === 'admin' && !target.disabled) {
+      const admCnt = await env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM accounts WHERE role = 'admin' AND disabled = 0"
+      ).first();
+      if (!admCnt || Number(admCnt.c) <= 1) {
+        return jsonResp({ error: 'Không thể khóa tài khoản admin hoạt động cuối cùng.' }, 400, request, env);
+      }
+    }
     const now = nowISO();
     const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, disabled = ?, updated_at = ? WHERE id = ?')
       .bind(displayName || target.username, disabled ? 1 : 0, now, targetId)];
@@ -1074,7 +1098,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.0', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.2', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1134,6 +1158,14 @@ export default {
         return jsonResp({ ok: true, revoked: sid }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/auth/change-password') {
+        const cpwKey = await sha256Hex(`change_pw|${account.id}`);
+        const cpwSince = new Date(Date.now() - 15 * 60000).toISOString();
+        const cpwFails = await env.DB.prepare(
+          'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+        ).bind(cpwKey, cpwSince).first();
+        if (cpwFails && Number(cpwFails.c) >= 10) {
+          return jsonResp({ error: 'Nhập sai mật khẩu hiện tại quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
+        }
         const body = await readJson(request) || {};
         const current = String(body.current_password || '');
         const next = String(body.new_password || '');
@@ -1141,6 +1173,8 @@ export default {
         if (current === next) return jsonResp({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' }, 400, request, env);
         const full = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(account.id).first();
         if (!full || !(await verifyPassword(current, full))) {
+          await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)')
+            .bind(cpwKey, nowISO()).run();
           return jsonResp({ error: 'Mật khẩu hiện tại không đúng.' }, 401, request, env);
         }
         const pw = await hashPassword(next); const now = nowISO();
@@ -1309,7 +1343,9 @@ export default {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
           // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
           const serverUpdatedAt = now;
-          const baseUpdatedAt = it.base_updated_at ? String(it.base_updated_at) : '';
+          const rawBase = it.base_updated_at ? String(it.base_updated_at) : '';
+          const parsedBase = rawBase ? Date.parse(rawBase) : NaN;
+          const baseUpdatedAt = (rawBase && Number.isFinite(parsedBase) && parsedBase <= Date.now() + 5 * 60000) ? new Date(parsedBase).toISOString() : '';
           if (baseUpdatedAt) {
             const cur = await env.DB.prepare(
               'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
@@ -1334,6 +1370,7 @@ export default {
         return jsonResp({ ok: true, upserted: stmts.length, conflicts, server_time: now }, 200, request, env);
       }
       if (request.method === 'GET' && path === '/api/sync/pull') {
+        const serverTime = nowISO();
         const since = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
         const storeFilter = url.searchParams.get('store') || '';
         let res;
@@ -1351,7 +1388,7 @@ export default {
           store: r.store, id: r.id, data: parseRecordData(r),
           updated_at: r.updated_at, deleted: Boolean(r.deleted),
         }));
-        return jsonResp({ ok: true, count: items.length, server_time: nowISO(), items }, 200, request, env);
+        return jsonResp({ ok: true, count: items.length, server_time: serverTime, items }, 200, request, env);
       }
 
       // --- Files R2 theo tai khoan ---
