@@ -13,7 +13,7 @@ const ALLOWED_STORES = new Set([
 ]);
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const SESSION_DAYS = 90;
-const PBKDF2_ITERATIONS = 120000;
+const PBKDF2_ITERATIONS = 100000; // Cloudflare Workers cap PBKDF2 at 100000 iterations
 let schemaPromise = null;
 
 function corsHeaders(request, env) {
@@ -73,8 +73,8 @@ async function hashPassword(password, saltB64, iterations) {
   const salt = saltB64 ? base64ToBytes(saltB64) : crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iterations || PBKDF2_ITERATIONS }, key, 256);
-  return { hash: bytesToBase64(new Uint8Array(bits)), salt: bytesToBase64(salt), iterations: iterations || PBKDF2_ITERATIONS };
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: Math.min(Number(iterations) || PBKDF2_ITERATIONS, 100000) }, key, 256);
+  return { hash: bytesToBase64(new Uint8Array(bits)), salt: bytesToBase64(salt), iterations: Math.min(Number(iterations) || PBKDF2_ITERATIONS, 100000) };
 }
 async function verifyPassword(password, account) {
   if (!account || !account.password_hash || !account.password_salt) return false;
@@ -110,7 +110,7 @@ async function ensureSchema(env) {
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
           role TEXT NOT NULL DEFAULT 'user', password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
-          password_iterations INTEGER NOT NULL DEFAULT 120000, must_change_password INTEGER NOT NULL DEFAULT 1,
+          password_iterations INTEGER NOT NULL DEFAULT 100000, must_change_password INTEGER NOT NULL DEFAULT 1,
           disabled INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_login_at TEXT)`),
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS sessions (
@@ -963,7 +963,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.0', stores: 13,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.0.1', stores: 13,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -979,8 +979,8 @@ export default {
     try {
       await ensureSchema(env);
 
-      if (request.method === 'POST' && path === '/api/auth/bootstrap') return handleBootstrap(request, env);
-      if (request.method === 'POST' && path === '/api/auth/login') return handleLogin(request, env);
+      if (request.method === 'POST' && path === '/api/auth/bootstrap') return await handleBootstrap(request, env);
+      if (request.method === 'POST' && path === '/api/auth/login') return await handleLogin(request, env);
       if (path === '/api/auth/register') {
         return jsonResp({ error: 'AuditPro không có đăng ký. Admin tạo tài khoản cho người dùng.' }, 403, request, env);
       }
@@ -1035,7 +1035,7 @@ export default {
           403, request, env);
       }
 
-      if (path.startsWith('/api/admin/')) return handleAdminUsers(request, env, account, path);
+      if (path.startsWith('/api/admin/')) return await handleAdminUsers(request, env, account, path);
 
       // --- Telegram theo tai khoan ---
       if (request.method === 'POST' && path === '/api/telegram/link-code') {
