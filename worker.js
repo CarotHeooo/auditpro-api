@@ -1,8 +1,8 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.0 — Tai khoan do admin tao, KHONG dang ky cong khai.
+// AuditPro Backend v2.1.0 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
-// TELEGRAM_WEBHOOK_SECRET (nen co), APP_URL (tuy chon).
+// TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
@@ -11,8 +11,10 @@ const ALLOWED_STORES = new Set([
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
   'cases', 'library', 'procedures', 'app_state'
 ]);
-const MAX_BODY_BYTES = 25 * 1024 * 1024;
-const SESSION_DAYS = 90;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_JSON_BYTES = 5 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const SESSION_DAYS = 14;
 const PBKDF2_ITERATIONS = 100000; // Cloudflare Workers cap PBKDF2 at 100000 iterations
 let schemaPromise = null;
 
@@ -210,9 +212,70 @@ async function getSessionAccount(request, env) {
   } catch (_) {}
   return row;
 }
-async function readJson(request) {
-  try { return await request.json(); } catch (_) { return null; }
+async function readJson(request, maxBytes) {
+  const limit = Number(maxBytes) || MAX_JSON_BYTES;
+  try {
+    if (!request.body) return null;
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try { await reader.cancel(); } catch (_) {}
+        return { __bodyTooLarge: true, limit };
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+    const text = new TextDecoder().decode(merged);
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (_) { return null; }
 }
+
+const ALLOWED_UPLOAD_EXTS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif',
+  '.xlsx', '.xls', '.csv', '.xml', '.docx', '.txt'
+]);
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel', 'text/csv', 'application/csv',
+  'application/xml', 'text/xml',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'text/plain', 'application/octet-stream'
+]);
+function verifyUploadBytes(name, contentType, bin) {
+  const lower = String(name || '').toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot) : '';
+  if (!ALLOWED_UPLOAD_EXTS.has(ext)) return { ok: false, error: 'Đuôi file không được phép: ' + (ext || '(không có)') };
+  const ct = String(contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_UPLOAD_MIMES.has(ct)) return { ok: false, error: 'MIME type không được phép: ' + ct };
+  if (!bin || bin.length === 0) return { ok: false, error: 'File rỗng.' };
+  if (bin.length > MAX_UPLOAD_BYTES) return { ok: false, error: 'File vượt giới hạn 10 MB.' };
+  const head = Array.from(bin.slice(0, 12));
+  const startsWith = (sig) => sig.every((b, i) => head[i] === b);
+  const textHead = new TextDecoder('utf-8', { fatal: false }).decode(bin.slice(0, 512)).trimStart().toLowerCase();
+  // Chặn tuyệt đối HTML / SVG / script giả mạo
+  if (/^<!doctype\s+html|^<html|^<script|^<svg|^<\?php/.test(textHead)) {
+    return { ok: false, error: 'Nội dung file chứa mã HTML/SVG/script bị chặn.' };
+  }
+  if (ext === '.pdf' && !startsWith([0x25, 0x50, 0x44, 0x46])) return { ok: false, error: 'File PDF không đúng magic bytes (%PDF).' };
+  if (ext === '.png' && !startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return { ok: false, error: 'File PNG không đúng magic bytes.' };
+  if ((ext === '.jpg' || ext === '.jpeg') && !startsWith([0xff, 0xd8, 0xff])) return { ok: false, error: 'File JPEG không đúng magic bytes.' };
+  if (ext === '.gif' && !(startsWith([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || startsWith([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]))) return { ok: false, error: 'File GIF không đúng magic bytes.' };
+  if (ext === '.webp' && !(startsWith([0x52, 0x49, 0x46, 0x46]) && head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50)) return { ok: false, error: 'File WebP không đúng magic bytes.' };
+  if ((ext === '.xlsx' || ext === '.docx') && !startsWith([0x50, 0x4b, 0x03, 0x04])) return { ok: false, error: 'File Office (.xlsx/.docx) không đúng chữ ký ZIP.' };
+  if (ext === '.xls' && !startsWith([0xd0, 0xcf, 0x11, 0xe0])) return { ok: false, error: 'File .xls không đúng chữ ký OLE2.' };
+  return { ok: true, ext, contentType: ct };
+}
+
 
 // ---------- Telegram ----------
 function appUrl(env) { return (env.APP_URL || 'https://carotheooo.github.io/Kiemtoan/').trim(); }
@@ -682,10 +745,9 @@ async function routeTelegramCallback(env, account, data, chatType) {
 async function handleTelegram(request, env) {
   await ensureSchema(env);
   const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-  if (secret) {
-    const got = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-    if (!timingSafeEqualStr(got, secret)) return new Response('Forbidden', { status: 403 });
-  }
+  if (!secret) return new Response('Webhook secret chưa được cấu hình (bắt buộc).', { status: 503 });
+  const got = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+  if (!timingSafeEqualStr(got, secret)) return new Response('Forbidden', { status: 403 });
   let update;
   try { update = await request.json(); } catch { return new Response('OK'); }
   const origin = new URL(request.url).origin;
@@ -698,7 +760,15 @@ async function handleTelegram(request, env) {
       await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id });
       return new Response('OK');
     }
+    if (chatType !== 'private') {
+      await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'Chỉ hỗ trợ thao tác trong chat riêng với bot.', show_alert: true });
+      return new Response('OK');
+    }
     const account = await getLinkedAccount(env, chatId);
+    if (account && account.telegram_user_id && cq.from && String(cq.from.id) !== String(account.telegram_user_id)) {
+      await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'Tài khoản Telegram không khớp người liên kết.', show_alert: true });
+      return new Response('OK');
+    }
     await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id });
     try {
       const screen = await routeTelegramCallback(env, account, String(cq.data || ''), chatType);
@@ -723,6 +793,19 @@ async function handleTelegram(request, env) {
       return new Response('OK');
     }
     if (cmd === '/link' || cmd === '/lienket') {
+      if (chatType !== 'private') {
+        await sendTelegramTo(env, chatId, '🔒 Vì lý do bảo mật, không được liên kết hoặc thao tác dữ liệu trong nhóm. Hãy nhắn tin riêng trực tiếp cho bot.');
+        return new Response('OK');
+      }
+      const attemptKey = 'tglink:' + chatId;
+      const sinceIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      const fails = await env.DB.prepare(
+        'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+      ).bind(attemptKey, sinceIso).first();
+      if (fails && Number(fails.c) >= 5) {
+        await sendTelegramTo(env, chatId, '⏳ Bạn đã nhập sai mã liên kết quá 5 lần trong 15 phút. Vui lòng thử lại sau.');
+        return new Response('OK');
+      }
       const code = arg.replace(/\D/g, '');
       if (!/^\d{6}$/.test(code)) {
         await sendTelegramTo(env, chatId, 'Gõ /link kèm mã 6 số lấy trong AuditPro.\nVí dụ: <code>/link 123456</code>');
@@ -735,6 +818,8 @@ async function handleTelegram(request, env) {
          WHERE c.code_hash = ? AND c.used_at IS NULL AND c.expires_at > ?`
       ).bind(codeHash, nowISO()).first();
       if (!row || row.disabled) {
+        await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)')
+          .bind(attemptKey, nowISO()).run();
         await sendTelegramTo(env, chatId, '❌ Mã liên kết sai hoặc đã hết hạn. Tạo mã mới trong AuditPro.');
         return new Response('OK');
       }
@@ -1006,6 +1091,22 @@ export default {
         await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
         return jsonResp({ ok: true }, 200, request, env);
       }
+      if (request.method === 'POST' && path === '/api/auth/logout-all') {
+        await env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(account.id).run();
+        await writeLog(env, account.id, 'logout_all', account.username);
+        return jsonResp({ ok: true, revoked_all: true }, 200, request, env);
+      }
+      if (request.method === 'GET' && path === '/api/auth/sessions') {
+        const list = await env.DB.prepare(
+          'SELECT id, created_at, expires_at, last_seen_at FROM sessions WHERE account_id = ? ORDER BY last_seen_at DESC'
+        ).bind(account.id).all();
+        return jsonResp({ ok: true, current_session_id: account.session_id, sessions: list.results || [] }, 200, request, env);
+      }
+      if (request.method === 'DELETE' && path.startsWith('/api/auth/sessions/')) {
+        const sid = decodeURIComponent(path.slice('/api/auth/sessions/'.length));
+        await env.DB.prepare('DELETE FROM sessions WHERE id = ? AND account_id = ?').bind(sid, account.id).run();
+        return jsonResp({ ok: true, revoked: sid }, 200, request, env);
+      }
       if (request.method === 'POST' && path === '/api/auth/change-password') {
         const body = await readJson(request) || {};
         const current = String(body.current_password || '');
@@ -1169,17 +1270,29 @@ export default {
 
       // --- Sync theo tai khoan ---
       if (request.method === 'POST' && path === '/api/sync/push') {
-        const body = await readJson(request) || {};
-        const items = Array.isArray(body.items) ? body.items : [];
+        const body = await readJson(request, MAX_JSON_BYTES);
+        if (body && body.__bodyTooLarge) return jsonResp({ error: 'Gói đồng bộ vượt giới hạn 5 MB.' }, 413, request, env);
+        const items = body && Array.isArray(body.items) ? body.items : [];
         if (!items.length) return jsonResp({ ok: true, upserted: 0, server_time: nowISO() }, 200, request, env);
         if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
-        const now = nowISO(); const stmts = [];
+        const now = nowISO(); const stmts = []; const conflicts = [];
         for (const it of items) {
           if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
             return jsonResp({ error: `Store hoặc id không hợp lệ: ${it && it.store}/${it && it.id}` }, 400, request, env);
           }
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
-          const updatedAt = String(it.updated_at || rec.updated_at || now);
+          // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
+          const serverUpdatedAt = now;
+          const baseUpdatedAt = it.base_updated_at ? String(it.base_updated_at) : '';
+          if (baseUpdatedAt) {
+            const cur = await env.DB.prepare(
+              'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
+            ).bind(account.id, it.store, String(it.id)).first();
+            if (cur && String(cur.updated_at) > baseUpdatedAt) {
+              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at });
+              continue;
+            }
+          }
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
           stmts.push(env.DB.prepare(
@@ -1187,13 +1300,12 @@ export default {
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, store, id) DO UPDATE SET
                audit_id = excluded.audit_id, data = excluded.data,
-               updated_at = excluded.updated_at, deleted = excluded.deleted
-             WHERE excluded.updated_at >= records.updated_at`
-          ).bind(account.id, it.store, String(it.id), auditId, JSON.stringify(rec), updatedAt, deleted));
+               updated_at = excluded.updated_at, deleted = excluded.deleted`
+          ).bind(account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted));
         }
-        await env.DB.batch(stmts);
-        await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi`);
-        return jsonResp({ ok: true, upserted: stmts.length, server_time: now }, 200, request, env);
+        if (stmts.length) await env.DB.batch(stmts);
+        await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi${conflicts.length ? `, ${conflicts.length} xung đột` : ''}`);
+        return jsonResp({ ok: true, upserted: stmts.length, conflicts, server_time: now }, 200, request, env);
       }
       if (request.method === 'GET' && path === '/api/sync/pull') {
         const since = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
@@ -1218,16 +1330,20 @@ export default {
 
       // --- Files R2 theo tai khoan ---
       if (request.method === 'POST' && path === '/api/files/upload') {
-        const body = await readJson(request) || {};
-        const name = safeFileName(body.name);
-        const contentType = String(body.contentType || 'application/octet-stream');
-        const b64 = String(body.base64 || '');
+        const body = await readJson(request, MAX_BODY_BYTES);
+        if (body && body.__bodyTooLarge) return jsonResp({ error: 'File upload vượt giới hạn kích thước.' }, 413, request, env);
+        const payload = body || {};
+        const name = safeFileName(payload.name);
+        const contentType = String(payload.contentType || 'application/octet-stream');
+        const b64 = String(payload.base64 || '');
         if (!b64) return jsonResp({ error: 'Thiếu dữ liệu file base64.' }, 400, request, env);
         let bin;
         try { bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)); }
         catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
+        const check = verifyUploadBytes(name, contentType, bin);
+        if (!check.ok) return jsonResp({ error: check.error }, 400, request, env);
         const key = `evidence/${account.id}/${Date.now()}_${name}`;
-        await env.FILES.put(key, bin, { httpMetadata: { contentType } });
+        await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
         await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
         await notifyAccount(ctx, env, account.id,
           `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
@@ -1241,7 +1357,17 @@ export default {
         const obj = await env.FILES.get(key);
         if (!obj) return jsonResp({ error: 'Không tìm thấy file.' }, 404, request, env);
         const ct = (obj.httpMetadata && obj.httpMetadata.contentType) || 'application/octet-stream';
-        return new Response(obj.body, { status: 200, headers: { 'Content-Type': ct, ...corsHeaders(request, env) } });
+        const dlName = safeFileName(key.split('/').pop() || 'file');
+        return new Response(obj.body, {
+          status: 200,
+          headers: {
+            'Content-Type': ct,
+            'Content-Disposition': `attachment; filename="${dlName}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+            ...corsHeaders(request, env),
+          }
+        });
       }
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
