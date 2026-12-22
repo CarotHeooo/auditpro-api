@@ -1425,7 +1425,15 @@ export default {
       }
       if (request.method === 'GET' && path === '/api/sync/pull') {
         const serverTime = nowISO();
-        const since = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
+        const sinceRaw = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
+        const sinceParts = String(sinceRaw).split('|');
+        const since = sinceParts[0] || '1970-01-01T00:00:00.000Z';
+        const sinceStore = sinceParts[1] || '';
+        const sinceId = sinceParts.slice(2).join('|') || '';
+        const cursorCond = sinceStore
+          ? '(updated_at > ? OR (updated_at = ? AND (store > ? OR (store = ? AND id > ?))))'
+          : 'updated_at > ?';
+        const cursorBinds = sinceStore ? [since, since, sinceStore, sinceStore, sinceId] : [since];
         const storeFilter = url.searchParams.get('store') || '';
         const rawLimit = Number(url.searchParams.get('limit'));
         const limit = (Number.isFinite(rawLimit) && rawLimit >= 1) ? Math.min(500, Math.floor(rawLimit)) : 500;
@@ -1433,12 +1441,12 @@ export default {
         if (storeFilter) {
           if (!ALLOWED_STORES.has(storeFilter)) return jsonResp({ error: 'Tên store không hợp lệ.' }, 400, request, env);
           res = await env.DB.prepare(
-            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND store = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT ?'
-          ).bind(account.id, storeFilter, since, limit + 1).all();
+            `SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND store = ? AND ${cursorCond} ORDER BY updated_at ASC, store ASC, id ASC LIMIT ?`
+          ).bind(account.id, storeFilter, ...cursorBinds, limit + 1).all();
         } else {
           res = await env.DB.prepare(
-            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT ?'
-          ).bind(account.id, since, limit + 1).all();
+            `SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND ${cursorCond} ORDER BY updated_at ASC, store ASC, id ASC LIMIT ?`
+          ).bind(account.id, ...cursorBinds, limit + 1).all();
         }
         const rows = res.results || [];
         const hasMore = rows.length > limit;
@@ -1447,7 +1455,8 @@ export default {
           store: r.store, id: r.id, data: parseRecordData(r),
           updated_at: r.updated_at, deleted: Boolean(r.deleted),
         }));
-        const nextSince = items.length ? items[items.length - 1].updated_at : since;
+        const lastIt = items.length ? items[items.length - 1] : null;
+        const nextSince = lastIt ? (hasMore ? `${lastIt.updated_at}|${lastIt.store}|${lastIt.id}` : lastIt.updated_at) : since;
         return jsonResp({ ok: true, count: items.length, has_more: hasMore, next_since: nextSince, server_time: serverTime, items }, 200, request, env);
       }
 
