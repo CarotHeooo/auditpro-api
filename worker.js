@@ -192,6 +192,9 @@ async function createSession(env, accountId) {
   const tokenHash = await sha256Hex(token);
   const now = new Date();
   const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
+  try {
+    await env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now.toISOString()).run();
+  } catch (_) {}
   await env.DB.prepare(
     'INSERT INTO sessions (id, token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).bind(randomId('ses'), tokenHash, accountId, now.toISOString(), expires.toISOString(), now.toISOString()).run();
@@ -207,8 +210,11 @@ async function getSessionAccount(request, env) {
      WHERE s.token_hash = ?`).bind(tokenHash).first();
   if (!row || row.disabled || String(row.session_expires_at) <= nowISO()) return null;
   try {
-    await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
-      .bind(nowISO(), row.session_id).run();
+    const lastSeenMs = row.last_seen_at ? Date.parse(String(row.last_seen_at)) : 0;
+    if (!Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > 15 * 60000) {
+      await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+        .bind(nowISO(), row.session_id).run();
+    }
   } catch (_) {}
   return row;
 }
@@ -1098,7 +1104,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.2', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.4', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1373,22 +1379,28 @@ export default {
         const serverTime = nowISO();
         const since = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
         const storeFilter = url.searchParams.get('store') || '';
+        const rawLimit = Number(url.searchParams.get('limit'));
+        const limit = (Number.isFinite(rawLimit) && rawLimit >= 1) ? Math.min(500, Math.floor(rawLimit)) : 500;
         let res;
         if (storeFilter) {
           if (!ALLOWED_STORES.has(storeFilter)) return jsonResp({ error: 'Tên store không hợp lệ.' }, 400, request, env);
           res = await env.DB.prepare(
-            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND store = ? AND updated_at > ? ORDER BY updated_at ASC'
-          ).bind(account.id, storeFilter, since).all();
+            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND store = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT ?'
+          ).bind(account.id, storeFilter, since, limit + 1).all();
         } else {
           res = await env.DB.prepare(
-            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND updated_at > ? ORDER BY updated_at ASC'
-          ).bind(account.id, since).all();
+            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT ?'
+          ).bind(account.id, since, limit + 1).all();
         }
-        const items = (res.results || []).map((r) => ({
+        const rows = res.results || [];
+        const hasMore = rows.length > limit;
+        const page = hasMore ? rows.slice(0, limit) : rows;
+        const items = page.map((r) => ({
           store: r.store, id: r.id, data: parseRecordData(r),
           updated_at: r.updated_at, deleted: Boolean(r.deleted),
         }));
-        return jsonResp({ ok: true, count: items.length, server_time: serverTime, items }, 200, request, env);
+        const nextSince = items.length ? items[items.length - 1].updated_at : since;
+        return jsonResp({ ok: true, count: items.length, has_more: hasMore, next_since: nextSince, server_time: serverTime, items }, 200, request, env);
       }
 
       // --- Files R2 theo tai khoan ---
