@@ -1333,6 +1333,36 @@ export default {
         ).bind(account.id).all();
         return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
       }
+      if (request.method === 'DELETE' && path.startsWith('/api/backup/')) {
+        const id = decodeURIComponent(path.slice('/api/backup/'.length));
+        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
+        if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        if (meta.r2_key) await env.FILES.delete(meta.r2_key);
+        await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
+        await writeLog(env, account.id, 'backup_delete', id);
+        return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
+      }
+      if (request.method === 'DELETE' && path === '/api/backups') {
+        const res = await env.DB.prepare('SELECT id, r2_key FROM backups WHERE account_id = ?').bind(account.id).all();
+        const rows = res.results || [];
+        for (const row of rows) { if (row.r2_key) await env.FILES.delete(row.r2_key); }
+        await env.DB.prepare('DELETE FROM backups WHERE account_id = ?').bind(account.id).run();
+        await writeLog(env, account.id, 'backup_delete_all', String(rows.length));
+        return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
+      }
+      if (request.method === 'DELETE' && path === '/api/cloud-data') {
+        const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
+        await env.DB.prepare('DELETE FROM records WHERE account_id = ?').bind(account.id).run();
+        let deletedFiles = 0;
+        let cursor;
+        do {
+          const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, cursor });
+          for (const obj of (listed.objects || [])) { await env.FILES.delete(obj.key); deletedFiles++; }
+          cursor = listed.truncated ? listed.cursor : undefined;
+        } while (cursor);
+        await writeLog(env, account.id, 'cloud_data_delete', `${Number(cnt && cnt.n) || 0} records, ${deletedFiles} files`);
+        return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles }, 200, request, env);
+      }
       if (request.method === 'GET' && path.startsWith('/api/backup/')) {
         const id = decodeURIComponent(path.slice('/api/backup/'.length));
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?')
