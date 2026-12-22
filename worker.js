@@ -90,6 +90,24 @@ function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 function nowISO() { return new Date().toISOString(); }
+
+function formatDateTimeVN(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 19).replace('T', ' ');
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    }).formatToParts(d);
+    const p = {};
+    parts.forEach((part) => { p[part.type] = part.value; });
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+  } catch (e) {
+    return raw.slice(0, 19).replace('T', ' ');
+  }
+}
 function publicUser(a) {
   if (!a) return null;
   return {
@@ -415,7 +433,7 @@ async function overviewScreen(env, account) {
       `🗂 Cuộc kiểm toán: <b>${counts.audits || 0}</b>`, `⚠️ Phát hiện: <b>${counts.findings || 0}</b>`,
       `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Tổng bản ghi: <b>${total}</b>`,
       `💾 Backup: <b>${b ? b.c : 0}</b> bản`,
-      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(last.created_at)}` : 'Chưa có backup nào.'].join('\n'),
+      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.'].join('\n'),
     keyboard: { inline_keyboard: [
       [btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')],
       [btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký', 'logs')], menuRow()] },
@@ -488,7 +506,7 @@ async function detailScreen(env, account, store, id, chatType, prefix) {
     if (v && v !== recordTitle(row, data)) lines.push(`${label}: ${esc(shortText(v, 500))}`);
   }
   if (row.audit_id) lines.push(`Cuộc kiểm toán: <code>${esc(row.audit_id)}</code>`);
-  lines.push(`Cập nhật: ${esc(row.updated_at || '')}`);
+  lines.push(`Cập nhật: ${esc(formatDateTimeVN(row.updated_at || ''))}`);
   const buttons = [];
   if (store === 'audits') {
     const rel = await env.DB.prepare(
@@ -520,7 +538,7 @@ async function backupsScreen(env, account, prefix) {
   if (!rows.length) lines.push('Chưa có backup nào.');
   for (const x of rows) {
     lines.push(`• <code>${esc(x.id)}</code> — ${x.record_count} bản ghi`);
-    lines.push(`  ${esc(x.created_at)}${x.note ? ' · ' + esc(shortText(x.note, 60)) : ''}`);
+    lines.push(`  ${esc(formatDateTimeVN(x.created_at))}${x.note ? ' · ' + esc(shortText(x.note, 60)) : ''}`);
   }
   return { text: lines.join('\n'),
     keyboard: { inline_keyboard: [[btn('➕ Tạo backup ngay', 'backup_now')], menuRow()] } };
@@ -532,7 +550,7 @@ async function logsScreen(env, account) {
   const rows = res.results || [];
   return {
     text: rows.length ? '🔄 <b>Nhật ký đồng bộ gần nhất</b>\n' + rows.map((x) =>
-      `• <b>${esc(x.action)}</b> ${esc(shortText(x.detail || '', 90))}\n  ${esc(x.created_at)}`).join('\n')
+      `• <b>${esc(x.action)}</b> ${esc(shortText(x.detail || '', 90))}\n  ${esc(formatDateTimeVN(x.created_at))}`).join('\n')
       : 'Chưa có nhật ký đồng bộ cho tài khoản này.',
     keyboard: { inline_keyboard: [[btn('📊 Tổng quan', 'overview')], menuRow()] },
   };
@@ -1104,7 +1122,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.4', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.5', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1304,7 +1322,7 @@ export default {
           String(body.note || '').slice(0, 200), now).run();
         await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi`);
         await notifyAccount(ctx, env, account.id,
-          `✅ <b>AuditPro Backup</b>\nTài khoản: @${esc(account.username)}\nID: <code>${esc(id)}</code>\nBản ghi: <b>${recordCount}</b>\n${esc(now)}`);
+          `✅ <b>AuditPro Backup</b>\nTài khoản: @${esc(account.username)}\nID: <code>${esc(id)}</code>\nBản ghi: <b>${recordCount}</b>\nGiờ Việt Nam: ${esc(formatDateTimeVN(now))}`);
         return jsonResp({ ok: true, id, checksum_sha256: checksum, record_count: recordCount, created_at: now },
           201, request, env);
       }
