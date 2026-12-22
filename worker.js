@@ -1,697 +1,1252 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v1.4: dong bo D1/R2 cho app AuditPro + dieu khien qua Telegram.
-// Bien Cloudflare can dat dang Secret: AUTH_TOKEN, TELEGRAM_BOT_TOKEN,
-// TELEGRAM_CHAT_ID, TELEGRAM_WEBHOOK_SECRET. Bien tuy chon: ALLOWED_ORIGIN, APP_URL.
-// KHONG ghi token vao file nay (repo public).
+// AuditPro Backend v2.0 — Tai khoan do admin tao, KHONG dang ky cong khai.
+// Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
+// Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
+// TELEGRAM_WEBHOOK_SECRET (nen co), APP_URL (tuy chon).
+// AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
+// KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '1.4';
-const STORES = [
+const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
-  'annual_plan', 'reviews', 'samples', 'rcm', 'procedures',
-  'employees', 'cases', 'library'
-];
-const STORE_SET = new Set(STORES);
+  'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
+  'cases', 'library', 'procedures', 'app_state'
+]);
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
-const CLOSED_STATUSES = new Set(['Đã khắc phục', 'Đã đóng', 'Hoàn thành', 'closed']);
+const SESSION_DAYS = 90;
+const PBKDF2_ITERATIONS = 120000;
 let schemaPromise = null;
 
-function nowISO() { return new Date().toISOString(); }
-function uid(prefix) {
-  return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
-}
 function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
-  const allowed = String(env.ALLOWED_ORIGIN || 'https://carotheooo.github.io').trim().replace(/\/+$/, '');
+  const allowed = (env.ALLOWED_ORIGIN || 'https://carotheooo.github.io').trim().replace(/\/+$/, '');
   const isLocal = origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:');
+  const allowOrigin = (origin === allowed || isLocal) ? origin : allowed;
   return {
-    'Access-Control-Allow-Origin': (origin === allowed || isLocal) ? origin : allowed,
-    'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization,Content-Type',
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
-    'Vary': 'Origin'
+    'Vary': 'Origin',
   };
 }
 function jsonResp(data, status, request, env) {
   return new Response(JSON.stringify(data), {
-    status: status || 200,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(request, env) }
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(request, env) },
   });
 }
-async function readJson(request) {
-  const len = Number(request.headers.get('Content-Length') || 0);
-  if (len > MAX_BODY_BYTES) throw new Error('Dữ liệu gửi lên quá lớn (tối đa 25MB).');
-  const text = await request.text();
-  if (!text) return {};
-  if (text.length > MAX_BODY_BYTES) throw new Error('Dữ liệu gửi lên quá lớn (tối đa 25MB).');
-  try { return JSON.parse(text); } catch (_) { throw new Error('Dữ liệu JSON không hợp lệ.'); }
+function timingSafeEqualStr(a, b) {
+  const sa = String(a || ''); const sb = String(b || '');
+  if (sa.length !== sb.length || sa.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
 }
-function timingSafeEqual(a, b) {
-  const x = String(a || ''), y = String(b || '');
-  let diff = x.length ^ y.length;
-  const n = Math.max(x.length, y.length);
-  for (let i = 0; i < n; i++) diff |= (x.charCodeAt(i % Math.max(x.length, 1)) || 0) ^ (y.charCodeAt(i % Math.max(y.length, 1)) || 0);
-  return diff === 0 && x.length > 0;
+function bearerToken(request) {
+  const auth = request.headers.get('Authorization') || '';
+  return auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 }
-function isAuthorized(request, env) {
-  const expected = String(env.AUTH_TOKEN || '').trim();
-  if (!expected) return false;
-  const header = request.headers.get('Authorization') || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  return timingSafeEqual(token, expected);
+function isAuthToken(request, env) {
+  const expected = (env.AUTH_TOKEN || '').trim();
+  return Boolean(expected) && timingSafeEqualStr(bearerToken(request), expected);
 }
 async function sha256Hex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
-function parseData(row) {
-  try { return JSON.parse(row.data); } catch (_) { return null; }
+function bytesToBase64(bytes) {
+  let bin = '';
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  return btoa(bin);
 }
-function auditIdOf(data, item) {
-  return String((data && (data.audit_id || data.auditId)) || (item && item.audit_id) || '');
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || ''));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
+function randomToken(bytes) {
+  const arr = new Uint8Array(bytes || 32);
+  crypto.getRandomValues(arr);
+  return bytesToBase64(arr).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function randomId(prefix) { return `${prefix}_${Date.now().toString(36)}_${randomToken(9)}`; }
+async function hashPassword(password, saltB64, iterations) {
+  const salt = saltB64 ? base64ToBytes(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iterations || PBKDF2_ITERATIONS }, key, 256);
+  return { hash: bytesToBase64(new Uint8Array(bits)), salt: bytesToBase64(salt), iterations: iterations || PBKDF2_ITERATIONS };
+}
+async function verifyPassword(password, account) {
+  if (!account || !account.password_hash || !account.password_salt) return false;
+  const got = await hashPassword(password, account.password_salt, Number(account.password_iterations) || PBKDF2_ITERATIONS);
+  return timingSafeEqualStr(got.hash, account.password_hash);
+}
+function safeFileName(name) {
+  return String(name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+}
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function nowISO() { return new Date().toISOString(); }
+function publicUser(a) {
+  if (!a) return null;
+  return {
+    id: a.id, username: a.username, display_name: a.display_name || a.username,
+    role: a.role, must_change_password: Boolean(a.must_change_password),
+    disabled: Boolean(a.disabled), created_at: a.created_at, last_login_at: a.last_login_at || null,
+  };
+}
+function validUsername(u) { return /^[a-z0-9][a-z0-9._-]{2,31}$/.test(String(u || '')); }
+function validPassword(p) { return String(p || '').length >= 8 && String(p || '').length <= 128; }
 
-/* ---------------- D1 schema (tuong thich ban cu va ban co account_id) ---------------- */
 async function tableColumns(env, table) {
   const res = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
   return (res.results || []).map((r) => r.name);
 }
-function ensureSchema(env) {
+async function ensureSchema(env) {
   if (!schemaPromise) {
     schemaPromise = (async () => {
       await env.DB.batch([
-        env.DB.prepare(`CREATE TABLE IF NOT EXISTS records (
-          store TEXT NOT NULL, id TEXT NOT NULL, audit_id TEXT NOT NULL DEFAULT '',
-          data TEXT NOT NULL, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY (store, id))`),
-        env.DB.prepare(`CREATE TABLE IF NOT EXISTS backups (
-          id TEXT PRIMARY KEY, created_at TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 4,
-          note TEXT NOT NULL DEFAULT '', record_count INTEGER NOT NULL DEFAULT 0,
-          checksum_sha256 TEXT NOT NULL DEFAULT '', data TEXT)`)
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
+          id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
+          role TEXT NOT NULL DEFAULT 'user', password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+          password_iterations INTEGER NOT NULL DEFAULT 120000, must_change_password INTEGER NOT NULL DEFAULT 1,
+          disabled INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_login_at TEXT)`),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, account_id TEXT NOT NULL,
+          created_at TEXT NOT NULL, expires_at TEXT NOT NULL, last_seen_at TEXT NOT NULL)`),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS telegram_links (
+          chat_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, telegram_user_id TEXT NOT NULL DEFAULT '',
+          telegram_username TEXT NOT NULL DEFAULT '', linked_at TEXT NOT NULL)`),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS link_codes (
+          code_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+          used_at TEXT, created_at TEXT NOT NULL)`),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+          attempt_key TEXT NOT NULL, attempted_at TEXT NOT NULL, success INTEGER NOT NULL DEFAULT 0)`),
       ]);
+
       const recordCols = await tableColumns(env, 'records');
+      if (!recordCols.length) {
+        await env.DB.prepare(`CREATE TABLE records (
+          account_id TEXT NOT NULL, store TEXT NOT NULL, id TEXT NOT NULL,
+          audit_id TEXT NOT NULL DEFAULT '', data TEXT NOT NULL,
+          updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (account_id, store, id))`).run();
+      } else if (!recordCols.includes('account_id')) {
+        await env.DB.batch([
+          env.DB.prepare(`CREATE TABLE IF NOT EXISTS records_new (
+            account_id TEXT NOT NULL, store TEXT NOT NULL, id TEXT NOT NULL,
+            audit_id TEXT NOT NULL DEFAULT '', data TEXT NOT NULL,
+            updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, store, id))`),
+          env.DB.prepare(`INSERT OR IGNORE INTO records_new
+            (account_id, store, id, audit_id, data, updated_at, deleted)
+            SELECT 'legacy', store, id, COALESCE(audit_id, ''), data, updated_at, COALESCE(deleted, 0) FROM records`),
+          env.DB.prepare('DROP TABLE records'),
+          env.DB.prepare('ALTER TABLE records_new RENAME TO records'),
+        ]);
+      }
+
       const backupCols = await tableColumns(env, 'backups');
+      if (!backupCols.length) {
+        await env.DB.prepare(`CREATE TABLE backups (
+          id TEXT PRIMARY KEY, account_id TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 4,
+          checksum_sha256 TEXT NOT NULL, record_count INTEGER NOT NULL DEFAULT 0,
+          r2_key TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`).run();
+      } else if (!backupCols.includes('account_id')) {
+        await env.DB.prepare("ALTER TABLE backups ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy'").run();
+      }
+
+      const logCols = await tableColumns(env, 'sync_log');
+      if (!logCols.length) {
+        await env.DB.prepare(`CREATE TABLE sync_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL DEFAULT 'legacy',
+          action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`).run();
+      } else if (!logCols.includes('account_id')) {
+        await env.DB.prepare("ALTER TABLE sync_log ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy'").run();
+      }
+
       await env.DB.batch([
-        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_updated ON records(updated_at)'),
-        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_store_audit ON records(store, audit_id)'),
-        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_backups_created ON backups(created_at)')
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_store_updated ON records(account_id, store, updated_at)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_audit ON records(account_id, audit_id, deleted)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_backups_account_created ON backups(account_id, created_at)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_telegram_links_account ON telegram_links(account_id)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
-      return {
-        recordsHasAccount: recordCols.includes('account_id'),
-        backupCols: new Set(backupCols)
-      };
     })().catch((err) => { schemaPromise = null; throw err; });
   }
   return schemaPromise;
 }
-function accountWhere(schema) { return schema.recordsHasAccount ? " AND account_id = 'legacy'" : ''; }
-
-async function upsertRecord(env, schema, store, id, data, updatedAt, deleted) {
-  const auditId = auditIdOf(data, null);
-  const values = schema.recordsHasAccount
-    ? ['legacy', store, id, auditId, JSON.stringify(data), updatedAt, deleted ? 1 : 0]
-    : [store, id, auditId, JSON.stringify(data), updatedAt, deleted ? 1 : 0];
-  const cols = schema.recordsHasAccount
-    ? '(account_id, store, id, audit_id, data, updated_at, deleted)'
-    : '(store, id, audit_id, data, updated_at, deleted)';
-  const conflict = schema.recordsHasAccount ? '(account_id, store, id)' : '(store, id)';
-  const sql = `INSERT INTO records ${cols} VALUES (${values.map(() => '?').join(',')})
-    ON CONFLICT${conflict} DO UPDATE SET audit_id = excluded.audit_id, data = excluded.data,
-    updated_at = excluded.updated_at, deleted = excluded.deleted
-    WHERE excluded.updated_at >= records.updated_at`;
-  return env.DB.prepare(sql).bind(...values);
+async function writeLog(env, accountId, action, detail) {
+  try {
+    await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
+      .bind(String(accountId || 'legacy'), String(action), String(detail || '').slice(0, 500), nowISO()).run();
+  } catch (_) {}
 }
-async function listRecords(env, schema, store, limit) {
-  const res = await env.DB.prepare(
-    `SELECT data, updated_at FROM records WHERE store = ? AND deleted = 0${accountWhere(schema)}
-     ORDER BY updated_at DESC LIMIT ?`
-  ).bind(store, limit || 50).all();
-  return (res.results || []).map(parseData).filter(Boolean);
-}
-async function getRecord(env, schema, store, id) {
-  const row = await env.DB.prepare(
-    `SELECT data, updated_at FROM records WHERE store = ? AND id = ? AND deleted = 0${accountWhere(schema)}`
-  ).bind(store, id).first();
-  return row ? parseData(row) : null;
-}
-async function createRecord(env, schema, store, data) {
-  const now = nowISO();
-  const rec = { ...data, updated_at: now };
-  const stmt = await upsertRecord(env, schema, store, String(rec.id), rec, now, false);
-  await stmt.run();
-  return rec;
-}
-
-/* ---------------- Backup ---------------- */
-async function createBackup(env, schema, dataObj, note, schemaVersion) {
-  const clean = {};
-  let recordCount = 0;
-  for (const store of STORES) {
-    clean[store] = Array.isArray(dataObj && dataObj[store]) ? dataObj[store] : [];
-    recordCount += clean[store].length;
-  }
-  const id = uid('bk');
-  const createdAt = nowISO();
-  const json = JSON.stringify(clean);
-  const checksum = await sha256Hex(json);
-  const r2Key = `backups/legacy/${id}.json`;
-  if (schema.backupCols.has('r2_key')) {
-    await env.FILES.put(r2Key, json, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
-  }
-  const values = {
-    id, account_id: 'legacy', created_at: createdAt,
-    schema_version: Number(schemaVersion) || 4,
-    note: String(note || '').slice(0, 200), record_count: recordCount,
-    checksum_sha256: checksum, data: json, r2_key: r2Key
-  };
-  const cols = Object.keys(values).filter((c) => schema.backupCols.has(c));
+async function createSession(env, accountId) {
+  const token = randomToken(32);
+  const tokenHash = await sha256Hex(token);
+  const now = new Date();
+  const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
   await env.DB.prepare(
-    `INSERT INTO backups (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`
-  ).bind(...cols.map((c) => values[c])).run();
-  return { id, created_at: createdAt, record_count: recordCount, checksum_sha256: checksum };
+    'INSERT INTO sessions (id, token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).bind(randomId('ses'), tokenHash, accountId, now.toISOString(), expires.toISOString(), now.toISOString()).run();
+  return { token, expires_at: expires.toISOString() };
 }
-async function listBackups(env, schema) {
-  const where = schema.backupCols.has('account_id') ? " WHERE account_id = 'legacy'" : '';
-  const res = await env.DB.prepare(
-    `SELECT * FROM backups${where} ORDER BY created_at DESC LIMIT 50`
-  ).all();
-  return (res.results || []).map((b) => ({
-    id: b.id, created_at: b.created_at, schema_version: b.schema_version,
-    note: b.note || '', record_count: Number(b.record_count) || 0,
-    checksum_sha256: b.checksum_sha256 || ''
-  }));
+async function getSessionAccount(request, env) {
+  const token = bearerToken(request);
+  if (!token || token.length < 20) return null;
+  const tokenHash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    `SELECT s.id AS session_id, s.expires_at AS session_expires_at, a.*
+     FROM sessions s JOIN accounts a ON a.id = s.account_id
+     WHERE s.token_hash = ?`).bind(tokenHash).first();
+  if (!row || row.disabled || String(row.session_expires_at) <= nowISO()) return null;
+  try {
+    await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+      .bind(nowISO(), row.session_id).run();
+  } catch (_) {}
+  return row;
+}
+async function readJson(request) {
+  try { return await request.json(); } catch (_) { return null; }
 }
 
-/* ---------------- Telegram ---------------- */
-function tgConfigured(env) {
-  return Boolean(String(env.TELEGRAM_BOT_TOKEN || '').trim() && String(env.TELEGRAM_CHAT_ID || '').trim());
-}
-async function tg(env, method, payload) {
-  const token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
-  if (!token) throw new Error('Chưa cấu hình TELEGRAM_BOT_TOKEN.');
-  const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await resp.json().catch(() => null);
-  if (!resp.ok || !data || data.ok !== true) {
-    throw new Error('Telegram lỗi: ' + ((data && data.description) || ('HTTP ' + resp.status)));
+// ---------- Telegram ----------
+function appUrl(env) { return (env.APP_URL || 'https://carotheooo.github.io/Kiemtoan/').trim(); }
+async function tgApi(env, method, payload) {
+  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!token) return { ok: false, description: 'Thiếu TELEGRAM_BOT_TOKEN' };
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    return await res.json().catch(() => ({ ok: res.ok }));
+  } catch (err) {
+    return { ok: false, description: err && err.message ? err.message : String(err) };
   }
-  return data.result;
 }
-function btn(text, data) { return { text, callback_data: data }; }
-function appUrl(env) { return String(env.APP_URL || 'https://carotheooo.github.io/Kiemtoan/').trim(); }
-function menuKeyboard(env) {
-  return { inline_keyboard: [
-    [btn('📊 Tổng quan', 'overview'), btn('📋 Cuộc kiểm toán', 'list:audits')],
-    [btn('🔎 Phát hiện', 'list:findings'), btn('📄 Chứng từ', 'list:documents')],
-    [btn('💾 Sao lưu', 'list:backups'), btn('🧾 Nhật ký', 'list:logs')],
-    [btn('➕ Tạo phát hiện', 'hint:finding'), btn('📝 Ghi chú', 'hint:note')],
-    [{ text: '🌐 Mở AuditPro', url: appUrl(env) }]
-  ] };
+async function sendTelegramTo(env, chatId, text, replyMarkup) {
+  if (!chatId) return false;
+  const payload = {
+    chat_id: String(chatId), text: String(text).slice(0, 4096), parse_mode: 'HTML',
+    link_preview_options: { is_disabled: true },
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const data = await tgApi(env, 'sendMessage', payload);
+  return Boolean(data && data.ok);
 }
-async function sendText(env, chatId, text, keyboard) {
-  const payload = { chat_id: chatId, text: String(text).slice(0, 4000), disable_web_page_preview: true };
-  if (keyboard) payload.reply_markup = keyboard;
-  return tg(env, 'sendMessage', payload);
+async function editTelegramTo(env, chatId, messageId, text, replyMarkup) {
+  if (!messageId) return sendTelegramTo(env, chatId, text, replyMarkup);
+  const payload = {
+    chat_id: String(chatId), message_id: messageId, text: String(text).slice(0, 4096),
+    parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const data = await tgApi(env, 'editMessageText', payload);
+  if (data && data.ok) return true;
+  if (data && String(data.description || '').includes('message is not modified')) return true;
+  return sendTelegramTo(env, chatId, text, replyMarkup);
 }
-async function showScreen(env, chatId, messageId, text, keyboard) {
-  if (messageId) {
+async function notifyAccount(ctx, env, accountId, text) {
+  const p = (async () => {
     try {
-      const payload = { chat_id: chatId, message_id: messageId, text: String(text).slice(0, 4000), disable_web_page_preview: true };
-      if (keyboard) payload.reply_markup = keyboard;
-      return await tg(env, 'editMessageText', payload);
-    } catch (_) { /* tin nhan cu khong sua duoc thi gui moi */ }
-  }
-  return sendText(env, chatId, text, keyboard);
+      const res = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
+        .bind(accountId).all();
+      for (const r of (res.results || [])) await sendTelegramTo(env, r.chat_id, text);
+    } catch (_) {}
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
 }
-function pickField(rec, keys) {
+function btn(text, callbackData) { return { text, callback_data: callbackData }; }
+function menuRow() { return [btn('🏠 Menu', 'menu')]; }
+function cbData(s) { return new TextEncoder().encode(s).length <= 64 ? s : 'toolong'; }
+function shortText(s, n) {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  const max = n || 48;
+  return t.length > max ? t.slice(0, max - 1) + '…' : t;
+}
+function parseRecordData(row) {
+  try { const d = JSON.parse((row && row.data) || '{}'); return d && typeof d === 'object' ? d : {}; }
+  catch (_) { return {}; }
+}
+function pickField(obj, keys) {
   for (const k of keys) {
-    const v = rec ? rec[k] : null;
-    if (v !== null && v !== undefined && String(v).trim() !== '') return String(v).trim();
+    const v = obj ? obj[k] : '';
+    if ((typeof v === 'string' && v.trim()) || typeof v === 'number') return String(v).trim();
   }
   return '';
 }
-function recordTitle(rec) {
-  return pickField(rec, ['title', 'name', 'doc_number', 'vendor', 'ten', 'tieu_de', 'code', 'subject', 'content', 'noi_dung']) || String(rec.id || '(không tên)');
+function recordTitle(row, data) {
+  return pickField(data, ['title', 'name', 'ten', 'tieu_de', 'audit_name', 'ten_cuoc_kiem_toan',
+    'subject', 'code', 'ma', 'ma_cuoc', 'description', 'mo_ta', 'content', 'noi_dung', 'note', 'ghi_chu']) || String(row.id);
 }
-function shortText(s, n) {
-  const t = String(s || '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? t.slice(0, n - 1) + '…' : t;
-}
-const STORE_LABELS = {
-  audits: '📋 Cuộc kiểm toán', findings: '🔎 Phát hiện',
-  documents: '📄 Chứng từ', logs: '🧾 Nhật ký'
-};
-async function overviewScreen(env, schema) {
-  const res = await env.DB.prepare(
-    `SELECT store, COUNT(*) AS c FROM records WHERE deleted = 0${accountWhere(schema)} GROUP BY store`
-  ).all();
-  const counts = {};
-  for (const r of res.results || []) counts[r.store] = Number(r.c) || 0;
-  const findings = await listRecords(env, schema, 'findings', 1000);
-  const open = findings.filter((f) => !CLOSED_STATUSES.has(String(f.status || ''))).length;
-  const backups = await listBackups(env, schema);
-  const last = await env.DB.prepare(
-    `SELECT MAX(updated_at) AS m FROM records WHERE 1 = 1${accountWhere(schema)}`
-  ).first();
-  const lines = [
-    '📊 TỔNG QUAN AUDITPRO',
-    `• Cuộc kiểm toán: ${counts.audits || 0}`,
-    `• Phát hiện: ${counts.findings || 0} (đang mở: ${open})`,
-    `• Chứng từ: ${counts.documents || 0}`,
-    `• Nhật ký: ${counts.logs || 0}`,
-    `• Bản sao lưu Cloud: ${backups.length}`,
-    backups.length ? `• Sao lưu gần nhất: ${String(backups[0].created_at || '').slice(0, 19).replace('T', ' ')}` : '• Chưa có bản sao lưu Cloud',
-    last && last.m ? `• Đồng bộ gần nhất: ${String(last.m).slice(0, 19).replace('T', ' ')}` : '• Chưa có dữ liệu đồng bộ. Vào app bấm Push trước.'
-  ];
-  return { text: lines.join('\n'), keyboard: { inline_keyboard: [
-    [btn('📋 Cuộc kiểm toán', 'list:audits'), btn('🔎 Phát hiện', 'list:findings')],
-    [btn('📄 Chứng từ', 'list:documents'), btn('💾 Sao lưu', 'list:backups')],
-    [btn('🏠 Menu', 'menu')]
-  ] } };
-}
-async function listScreen(env, schema, store) {
-  if (store === 'backups') {
-    const backups = await listBackups(env, schema);
-    const lines = ['💾 SAO LƯU CLOUD'];
-    if (!backups.length) lines.push('Chưa có bản sao lưu nào.');
-    backups.slice(0, 8).forEach((b, i) => {
-      lines.push(`${i + 1}. ${String(b.created_at || '').slice(0, 19).replace('T', ' ')} • ${b.record_count} bản ghi${b.note ? ' • ' + shortText(b.note, 40) : ''}`);
-    });
-    return { text: lines.join('\n'), keyboard: { inline_keyboard: [
-      [btn('➕ Tạo sao lưu từ dữ liệu Cloud', 'backup:create')],
-      [btn('🏠 Menu', 'menu')]
-    ] } };
-  }
-  const rows = await listRecords(env, schema, store, 10);
-  const lines = [STORE_LABELS[store] || store];
-  if (!rows.length) lines.push('Chưa có dữ liệu. Vào app bấm Push để đẩy lên Cloud.');
-  rows.forEach((r, i) => {
-    const extra = store === 'findings' ? ` [${r.risk || 'Chưa rõ'} • ${r.status || 'Chưa rõ'}]` : '';
-    lines.push(`${i + 1}. ${shortText(recordTitle(r), 70)}${extra}`);
-  });
-  const keyboard = { inline_keyboard: rows.map((r, i) => [
-    btn(`${i + 1}. ${shortText(recordTitle(r), 42)}`, `detail|${store}|${r.id}`)
-  ]) };
-  keyboard.inline_keyboard.push([btn('🏠 Menu', 'menu')]);
-  return { text: lines.join('\n'), keyboard };
-}
-function detailScreen(store, rec) {
-  const fields = [
-    ['Mã cuộc kiểm toán', ['code']],
-    ['Trạng thái', ['status', 'trang_thai']],
-    ['Mức rủi ro', ['risk', 'muc_do']],
-    ['Số chứng từ', ['doc_number']],
-    ['Nhà cung cấp', ['vendor']],
-    ['Ngày chứng từ', ['doc_date']],
-    ['Số tiền', ['total', 'amount']],
-    ['Hiện trạng', ['condition']],
-    ['Ảnh hưởng', ['effect']],
-    ['Phạm vi', ['scope']],
-    ['Mục tiêu', ['objective']],
-    ['Người phụ trách', ['owner']],
-    ['Hạn xử lý', ['due_date']],
-    ['Khuyến nghị', ['recommendation']],
-    ['File R2', ['r2_key', 'file_key']]
-  ];
-  const lines = [`${STORE_LABELS[store] || store}`, recordTitle(rec), `Mã: ${rec.id}`];
-  for (const [label, keys] of fields) {
-    const v = pickField(rec, keys);
-    if (v) lines.push(`• ${label}: ${shortText(v, 300)}`);
-  }
-  const desc = pickField(rec, ['desc', 'description', 'mo_ta', 'detail', 'chi_tiet', 'content', 'noi_dung', 'notes', 'caption']);
-  if (desc && desc !== recordTitle(rec)) lines.push('', shortText(desc, 1200));
+function recordStatus(data) { return pickField(data, ['status', 'trang_thai', 'state', 'tinh_trang']); }
+const TG_STORE_CODE = { audits: 'a', findings: 'f', documents: 'd' };
+const TG_CODE_STORE = { a: 'audits', f: 'findings', d: 'documents' };
+const TG_STORE_LABEL = { audits: '🗂 Cuộc kiểm toán', findings: '⚠️ Phát hiện', documents: '📁 Tài liệu' };
+
+function mainKeyboard(env, chatType, account) {
   const rows = [];
+  if (!chatType || chatType === 'private') {
+    rows.push([{ text: '📱 Mở AuditPro trong Telegram', web_app: { url: appUrl(env) } }]);
+  }
+  if (!account) {
+    rows.push([btn('🔗 Cách liên kết tài khoản', 'link_help'), btn('❓ Hướng dẫn', 'help')]);
+    return { inline_keyboard: rows };
+  }
+  rows.push([btn('📊 Tổng quan', 'overview'), btn('🗂 Cuộc kiểm toán', 'audits')]);
+  rows.push([btn('⚠️ Phát hiện', 'findings'), btn('📁 Tài liệu', 'documents')]);
+  rows.push([btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký đồng bộ', 'logs')]);
+  rows.push([btn('🔎 Tìm kiếm', 'search_help'), btn('❓ Hướng dẫn', 'help')]);
+  return { inline_keyboard: rows };
+}
+function menuScreen(env, chatType, account) {
+  if (!account) {
+    return {
+      text: '🤖 <b>AuditPro trên Telegram</b>\nChat này chưa liên kết tài khoản.\n\nMở AuditPro, đăng nhập, vào <b>Cài đặt → Tài khoản & Cloud → Tạo mã liên kết Telegram</b>, rồi gửi vào đây:\n<code>/link 123456</code>',
+      keyboard: mainKeyboard(env, chatType, null),
+    };
+  }
+  return {
+    text: `🤖 <b>AuditPro trên Telegram</b>\nTài khoản: <b>${esc(account.display_name || account.username)}</b> (@${esc(account.username)})\nDữ liệu lấy từ Cloudflare của riêng tài khoản này.\n\nNhắn thẳng từ khóa để tìm kiếm, gửi ảnh/file để lưu bằng chứng, hoặc gõ /help.`,
+    keyboard: mainKeyboard(env, chatType, account),
+  };
+}
+function helpScreen(env, chatType, account) {
+  const lines = ['❓ <b>Cách thao tác</b>', '/menu — menu nút bấm', '/app — mở AuditPro trong Telegram',
+    '/whoami — tài khoản đang liên kết', '/link <b>mã 6 số</b> — liên kết tài khoản', '/unlink — hủy liên kết chat này'];
+  if (account) {
+    lines.push('/tongquan — số liệu tổng quan', '/kiemtoan — danh sách cuộc kiểm toán',
+      '/phathien — danh sách phát hiện', '/tailieu — tài liệu, bằng chứng',
+      '/tim <b>từ khóa</b> — tìm dữ liệu của tài khoản, hoặc nhắn thẳng từ khóa',
+      '/taophathien <b>nội dung</b> — tạo phát hiện nhanh', '/ghichu <b>nội dung</b> — lưu ghi chú nhanh',
+      '/backup — xem bản sao lưu', '/taobackup — tạo backup ngay', '/log — nhật ký đồng bộ', '',
+      'Gửi ảnh hoặc file vào đây để lưu bằng chứng vào đúng tài khoản.');
+  } else {
+    lines.push('', 'Chưa liên kết thì bot không đọc được dữ liệu nào.');
+  }
+  return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
+}
+async function overviewScreen(env, account) {
+  const res = await env.DB.prepare(
+    "SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' GROUP BY store"
+  ).bind(account.id).all();
+  const counts = {}; let total = 0;
+  for (const r of (res.results || [])) { counts[r.store] = r.c; total += r.c; }
+  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
+  const last = await env.DB.prepare(
+    'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+  return {
+    text: ['📊 <b>Tổng quan AuditPro</b>', `Tài khoản: <b>@${esc(account.username)}</b>`,
+      `🗂 Cuộc kiểm toán: <b>${counts.audits || 0}</b>`, `⚠️ Phát hiện: <b>${counts.findings || 0}</b>`,
+      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Tổng bản ghi: <b>${total}</b>`,
+      `💾 Backup: <b>${b ? b.c : 0}</b> bản`,
+      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(last.created_at)}` : 'Chưa có backup nào.'].join('\n'),
+    keyboard: { inline_keyboard: [
+      [btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')],
+      [btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký', 'logs')], menuRow()] },
+  };
+}
+async function statsScreen(env, account) {
+  const res = await env.DB.prepare(
+    "SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' GROUP BY store ORDER BY store"
+  ).bind(account.id).all();
+  const rows = res.results || [];
+  return {
+    text: rows.length ? '📊 <b>Bản ghi theo store</b>\n' + rows.map((x) => `• ${esc(x.store)}: <b>${x.c}</b>`).join('\n')
+      : 'Chưa có bản ghi nào trong tài khoản này.',
+    keyboard: { inline_keyboard: [menuRow()] },
+  };
+}
+async function listScreen(env, account, store, auditId) {
+  let res;
+  if (auditId) {
+    res = await env.DB.prepare(
+      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND audit_id = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
+    ).bind(account.id, store, auditId).all();
+  } else {
+    res = await env.DB.prepare(
+      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
+    ).bind(account.id, store).all();
+  }
+  const rows = res.results || [];
+  const label = TG_STORE_LABEL[store] || store;
+  if (!rows.length) {
+    return { text: `${label}\n\nTài khoản này chưa có dữ liệu.`, keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const lines = [`${label} <b>gần nhất</b>`, 'Bấm một mục để xem chi tiết.'];
+  const buttons = [];
+  rows.forEach((row, i) => {
+    const data = parseRecordData(row); const title = recordTitle(row, data); const status = recordStatus(data);
+    lines.push(`${i + 1}. <b>${esc(shortText(title, 80))}</b>${status ? ' — ' + esc(status) : ''}`);
+    buttons.push([btn(`${i + 1}. ${shortText(title, 42)}`, cbData(`v:${TG_STORE_CODE[store]}:${row.id}`))]);
+  });
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
+}
+async function detailScreen(env, account, store, id, chatType, prefix) {
+  const row = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND id = ? AND deleted = 0'
+  ).bind(account.id, store, id).first();
+  if (!row) {
+    return { text: 'Không tìm thấy mục này trong tài khoản đang liên kết.',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const data = parseRecordData(row); const lines = [];
+  if (prefix) lines.push(prefix, '');
+  lines.push(`${TG_STORE_LABEL[store] || store}`);
+  lines.push(`<b>${esc(shortText(recordTitle(row, data), 160))}</b>`);
+  lines.push(`Mã: <code>${esc(row.id)}</code>`);
+  const fields = [
+    ['Trạng thái', ['status', 'trang_thai', 'state', 'tinh_trang']],
+    ['Mức độ', ['risk', 'risk_level', 'muc_do', 'severity', 'priority', 'uu_tien']],
+    ['Đơn vị / phòng ban', ['department', 'phong_ban', 'don_vi', 'unit']],
+    ['Người phụ trách', ['owner', 'nguoi_phu_trach', 'assignee', 'auditor', 'kiem_toan_vien']],
+    ['Ngày bắt đầu', ['start_date', 'ngay_bat_dau', 'from_date']],
+    ['Ngày kết thúc', ['end_date', 'ngay_ket_thuc', 'to_date']],
+    ['Hạn xử lý', ['due_date', 'deadline', 'han_xu_ly', 'han_hoan_thanh']],
+    ['Mô tả', ['description', 'mo_ta', 'detail', 'chi_tiet', 'content', 'noi_dung']],
+    ['Khuyến nghị', ['recommendation', 'khuyen_nghi', 'action', 'bien_phap']],
+    ['File R2', ['r2_key', 'file_key', 'key']],
+  ];
+  for (const [label, keys] of fields) {
+    const v = pickField(data, keys);
+    if (v && v !== recordTitle(row, data)) lines.push(`${label}: ${esc(shortText(v, 500))}`);
+  }
+  if (row.audit_id) lines.push(`Cuộc kiểm toán: <code>${esc(row.audit_id)}</code>`);
+  lines.push(`Cập nhật: ${esc(row.updated_at || '')}`);
+  const buttons = [];
+  if (store === 'audits') {
+    const rel = await env.DB.prepare(
+      'SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND audit_id = ? AND deleted = 0 GROUP BY store'
+    ).bind(account.id, row.id).all();
+    const counts = {};
+    for (const r of (rel.results || [])) counts[r.store] = r.c;
+    lines.push('', `Liên quan: ⚠️ ${counts.findings || 0} phát hiện · 📁 ${counts.documents || 0} tài liệu · 🧪 ${counts.samples || 0} mẫu`);
+    buttons.push([btn('⚠️ Phát hiện của cuộc này', cbData(`af:${row.id}`))]);
+    buttons.push([btn('⬅ Danh sách kiểm toán', 'audits')]);
+  }
   if (store === 'findings') {
-    rows.push([btn('🟡 Mở', `fs:o:${rec.id}`), btn('🔵 Đang xử lý', `fs:p:${rec.id}`), btn('✅ Đã khắc phục', `fs:d:${rec.id}`)]);
+    buttons.push([btn('🔓 Mở', cbData(`fs:o:${row.id}`)), btn('🛠 Đang xử lý', cbData(`fs:p:${row.id}`)),
+      btn('✅ Hoàn thành', cbData(`fs:d:${row.id}`))]);
+    buttons.push([btn('⬅ Danh sách phát hiện', 'findings')]);
   }
-  if (store === 'audits') rows.push([btn('🔎 Phát hiện của cuộc này', `auditfindings:${rec.id}`)]);
-  rows.push([btn('⬅️ Danh sách', `list:${store}`), btn('🏠 Menu', 'menu')]);
-  return { text: lines.join('\n'), keyboard: { inline_keyboard: rows } };
+  if (store === 'documents') buttons.push([btn('⬅ Danh sách tài liệu', 'documents')]);
+  if (!chatType || chatType === 'private') buttons.push([{ text: '📱 Mở AuditPro', web_app: { url: appUrl(env) } }]);
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
 }
-async function createFinding(env, schema, title) {
-  const clean = String(title || '').trim().slice(0, 300);
-  if (!clean) throw new Error('Thiếu nội dung phát hiện.');
-  return createRecord(env, schema, 'findings', {
-    id: uid('fn'), audit_id: '', title: clean, name: clean,
-    status: 'Mở', trang_thai: 'Mở', risk: 'Trung bình', condition: clean,
-    source: 'telegram', created_at: nowISO().slice(0, 10)
+async function backupsScreen(env, account, prefix) {
+  const res = await env.DB.prepare(
+    'SELECT id, record_count, note, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 8'
+  ).bind(account.id).all();
+  const rows = res.results || []; const lines = [];
+  if (prefix) lines.push(prefix, '');
+  lines.push('💾 <b>Bản sao lưu của tài khoản</b>');
+  if (!rows.length) lines.push('Chưa có backup nào.');
+  for (const x of rows) {
+    lines.push(`• <code>${esc(x.id)}</code> — ${x.record_count} bản ghi`);
+    lines.push(`  ${esc(x.created_at)}${x.note ? ' · ' + esc(shortText(x.note, 60)) : ''}`);
+  }
+  return { text: lines.join('\n'),
+    keyboard: { inline_keyboard: [[btn('➕ Tạo backup ngay', 'backup_now')], menuRow()] } };
+}
+async function logsScreen(env, account) {
+  const res = await env.DB.prepare(
+    'SELECT action, detail, created_at FROM sync_log WHERE account_id = ? ORDER BY created_at DESC LIMIT 10'
+  ).bind(account.id).all();
+  const rows = res.results || [];
+  return {
+    text: rows.length ? '🔄 <b>Nhật ký đồng bộ gần nhất</b>\n' + rows.map((x) =>
+      `• <b>${esc(x.action)}</b> ${esc(shortText(x.detail || '', 90))}\n  ${esc(x.created_at)}`).join('\n')
+      : 'Chưa có nhật ký đồng bộ cho tài khoản này.',
+    keyboard: { inline_keyboard: [[btn('📊 Tổng quan', 'overview')], menuRow()] },
+  };
+}
+async function searchScreen(env, account, keyword) {
+  const kw = String(keyword || '').trim().slice(0, 100);
+  if (kw.length < 2) {
+    return { text: '🔎 Gõ /tim kèm từ khóa, ví dụ:\n<code>/tim thuế</code>\nHoặc nhắn thẳng từ khóa vào đây.',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const like = '%' + kw.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
+  const res = await env.DB.prepare(
+    "SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' AND data LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15"
+  ).bind(account.id, like).all();
+  const rows = res.results || [];
+  if (!rows.length) {
+    return { text: `🔎 Không thấy dữ liệu chứa “${esc(kw)}” trong tài khoản này.`,
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const lines = [`🔎 <b>Kết quả cho “${esc(kw)}”</b>`]; const buttons = [];
+  rows.forEach((row, i) => {
+    const data = parseRecordData(row); const title = recordTitle(row, data);
+    lines.push(`${i + 1}. ${esc(TG_STORE_LABEL[row.store] || row.store)}: <b>${esc(shortText(title, 80))}</b>`);
+    if (TG_STORE_CODE[row.store]) {
+      buttons.push([btn(`${i + 1}. ${shortText(title, 42)}`, cbData(`v:${TG_STORE_CODE[row.store]}:${row.id}`))]);
+    }
   });
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
 }
-async function createNote(env, schema, text) {
+async function createRecord(env, account, store, data, auditId) {
+  const now = nowISO();
+  await env.DB.prepare(
+    'INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted) VALUES (?, ?, ?, ?, ?, ?, 0)'
+  ).bind(account.id, store, String(data.id), String(auditId || ''), JSON.stringify(data), now).run();
+  return now;
+}
+async function createFindingScreen(env, account, title, chatType) {
+  const clean = String(title || '').trim().slice(0, 500);
+  if (!clean) {
+    return { text: '⚠️ Gõ /taophathien kèm nội dung, ví dụ:\n<code>/taophathien Thiếu biên bản đối chiếu kho</code>',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const now = nowISO(); const id = `tgf_${Date.now()}_${randomToken(4)}`;
+  await createRecord(env, account, 'findings', {
+    id, title: clean, name: clean, status: 'Mới', trang_thai: 'Mới',
+    source: 'telegram', created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_create_finding', `${id}: ${clean}`);
+  return detailScreen(env, account, 'findings', id, chatType, '✅ Đã tạo phát hiện từ Telegram.');
+}
+async function createNoteScreen(env, account, text) {
   const clean = String(text || '').trim().slice(0, 1000);
-  if (!clean) throw new Error('Thiếu nội dung ghi chú.');
-  return createRecord(env, schema, 'logs', {
-    id: uid('log'), title: shortText(clean, 80), content: clean,
-    source: 'telegram', created_at: nowISO()
-  });
+  if (!clean) return { text: '📝 Gõ /ghichu kèm nội dung cần lưu.', keyboard: { inline_keyboard: [menuRow()] } };
+  const now = nowISO(); const id = `tgn_${Date.now()}_${randomToken(4)}`;
+  await createRecord(env, account, 'logs', {
+    id, title: shortText(clean, 120), content: clean, noi_dung: clean,
+    source: 'telegram', created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_create_note', clean);
+  return { text: `✅ Đã lưu ghi chú vào tài khoản @${esc(account.username)}.\n${esc(clean)}`,
+    keyboard: { inline_keyboard: [menuRow()] } };
 }
-async function updateFindingStatus(env, schema, id, code) {
-  const labels = { o: 'Mở', p: 'Đang xử lý', d: 'Đã khắc phục' };
-  const rec = await getRecord(env, schema, 'findings', id);
-  if (!rec) throw new Error('Không tìm thấy phát hiện này trên Cloud.');
-  rec.status = labels[code] || 'Mở';
-  rec.trang_thai = rec.status;
-  const now = nowISO();
-  rec.updated_at = now;
-  const stmt = await upsertRecord(env, schema, 'findings', String(rec.id), rec, now, false);
-  await stmt.run();
-  return rec;
+async function updateFindingStatus(env, account, id, code, chatType) {
+  const labels = { o: 'Mở', p: 'Đang xử lý', d: 'Hoàn thành' };
+  const label = labels[code];
+  if (!label) return menuScreen(env, chatType, account);
+  const row = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND id = ? AND deleted = 0'
+  ).bind(account.id, 'findings', id).first();
+  if (!row) return detailScreen(env, account, 'findings', id, chatType);
+  const data = parseRecordData(row); const now = nowISO();
+  data.status = label; data.trang_thai = label; data.updated_at = now;
+  await env.DB.prepare('UPDATE records SET data = ?, updated_at = ? WHERE account_id = ? AND store = ? AND id = ?')
+    .bind(JSON.stringify(data), now, account.id, 'findings', id).run();
+  await writeLog(env, account.id, 'telegram_finding_status', `${id}: ${label}`);
+  return detailScreen(env, account, 'findings', id, chatType, `✅ Đã đổi trạng thái: <b>${esc(label)}</b>`);
 }
-function safeFileName(name) {
-  return String(name || 'file').replace(/[^\w.\-]+/g, '_').slice(0, 100) || 'file';
-}
-async function handleTelegramFile(env, schema, chatId, msg) {
-  let fileId = '', rawName = '', mime = 'application/octet-stream';
-  if (Array.isArray(msg.photo) && msg.photo.length) {
-    fileId = msg.photo[msg.photo.length - 1].file_id;
-    rawName = `anh_telegram_${Date.now()}.jpg`;
-    mime = 'image/jpeg';
-  } else if (msg.document) {
-    fileId = msg.document.file_id;
-    rawName = msg.document.file_name || `tai_lieu_${Date.now()}`;
-    mime = msg.document.mime_type || mime;
-  } else if (msg.video) {
-    fileId = msg.video.file_id; rawName = msg.video.file_name || `video_${Date.now()}.mp4`; mime = msg.video.mime_type || 'video/mp4';
-  } else if (msg.voice) {
-    fileId = msg.voice.file_id; rawName = `ghi_am_${Date.now()}.ogg`; mime = msg.voice.mime_type || 'audio/ogg';
-  } else if (msg.audio) {
-    fileId = msg.audio.file_id; rawName = msg.audio.file_name || `am_thanh_${Date.now()}.mp3`; mime = msg.audio.mime_type || 'audio/mpeg';
+async function createSnapshotBackup(env, account, note) {
+  const res = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10000'
+  ).bind(account.id).all();
+  const dataObj = {};
+  ALLOWED_STORES.forEach((s) => { dataObj[s] = []; });
+  let recordCount = 0;
+  for (const row of (res.results || [])) {
+    if (!dataObj[row.store]) continue;
+    const data = parseRecordData(row);
+    const obj = { id: row.id, ...data };
+    if (row.audit_id && !obj.audit_id) obj.audit_id = row.audit_id;
+    dataObj[row.store].push(obj); recordCount++;
   }
-  if (!fileId) return false;
-  const info = await tg(env, 'getFile', { file_id: fileId });
-  const token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
-  const resp = await fetch(`https://api.telegram.org/file/bot${token}/${info.file_path}`);
-  if (!resp.ok) throw new Error('Không tải được file từ Telegram (HTTP ' + resp.status + ').');
-  const buf = await resp.arrayBuffer();
+  const serialized = JSON.stringify(dataObj);
+  const checksum = await sha256Hex(serialized);
   const now = nowISO();
-  const key = `evidence/telegram/${now.slice(0, 10)}/${uid('tg')}-${safeFileName(rawName)}`;
-  await env.FILES.put(key, buf, { httpMetadata: { contentType: mime } });
+  const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}`;
+  const r2Key = `backups/${account.id}/${id}.json`;
+  await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+  await env.DB.prepare(
+    'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(id, account.id, 4, checksum, recordCount, r2Key, String(note || 'Tạo từ Telegram').slice(0, 200), now).run();
+  await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi`);
+  return { id, recordCount, created_at: now, checksum_sha256: checksum };
+}
+async function handleTelegramFile(env, account, msg, chatId) {
+  const doc = msg.document || null;
+  const photos = Array.isArray(msg.photo) ? msg.photo : [];
+  const photo = photos.length ? photos[photos.length - 1] : null;
+  const fileId = doc ? doc.file_id : (photo ? photo.file_id : '');
+  if (!fileId) return false;
+  const fileSize = Number((doc && doc.file_size) || (photo && photo.file_size) || 0);
+  if (fileSize > 20 * 1024 * 1024) {
+    await sendTelegramTo(env, chatId, '❌ File trên 20MB, bot không tải trực tiếp được. Hãy tải bằng app.');
+    return true;
+  }
+  const info = await tgApi(env, 'getFile', { file_id: fileId });
+  const filePath = info && info.result && info.result.file_path;
+  if (!info.ok || !filePath) {
+    await sendTelegramTo(env, chatId, '❌ Không lấy được file từ Telegram: ' + esc((info && info.description) || 'lỗi không rõ'));
+    return true;
+  }
+  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  const dl = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+  if (!dl.ok) { await sendTelegramTo(env, chatId, `❌ Tải file lỗi HTTP ${dl.status}.`); return true; }
+  const buf = await dl.arrayBuffer();
   const caption = String(msg.caption || '').trim().slice(0, 500);
-  await createRecord(env, schema, 'documents', {
-    id: uid('doc'), audit_id: '', title: rawName, name: rawName,
-    r2_key: key, file_key: key, caption, source: 'telegram', size: buf.byteLength,
-    doc_type: 'Bằng chứng Telegram', doc_number: rawName, vendor: 'Telegram',
-    doc_date: now.slice(0, 10), total: 0, notes: caption, has_signature: 'Chưa rõ',
-    created_at: now
-  });
-  await sendText(env, chatId,
-    `✅ Đã lưu bằng chứng lên Cloud.\n• File: ${rawName}\n• Dung lượng: ${Math.round(buf.byteLength / 1024)} KB\nVào app bấm Pull để kéo về máy.`,
-    { inline_keyboard: [[btn('📄 Chứng từ', 'list:documents')], [btn('🏠 Menu', 'menu')]] });
+  const rawName = (doc && doc.file_name) || caption || 'bang-chung-telegram.jpg';
+  let safeName = safeFileName(rawName);
+  if (photo && !/\.[a-z0-9]+$/i.test(safeName)) safeName += '.jpg';
+  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
+  const contentType = (doc && doc.mime_type) || 'image/jpeg';
+  await env.FILES.put(key, buf, { httpMetadata: { contentType } });
+  const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
+  await createRecord(env, account, 'documents', {
+    id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
+    source: 'telegram', size: buf.byteLength, created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_file_upload', `${key} (${buf.byteLength} bytes)`);
+  await sendTelegramTo(env, chatId,
+    `✅ Đã lưu bằng chứng vào tài khoản @${esc(account.username)}.\nFile: <b>${esc(shortText(rawName, 100))}</b>\nKey: <code>${esc(key)}</code>`,
+    { inline_keyboard: [[btn('📁 Tài liệu', 'documents')], menuRow()] });
   return true;
 }
-async function handleCallback(env, schema, chatId, messageId, data) {
-  if (data === 'menu') {
-    return showScreen(env, chatId, messageId, '🤖 AUDITPRO\nChọn chức năng bên dưới, hoặc gửi ảnh/tài liệu vào đây để lưu bằng chứng lên Cloud.', menuKeyboard(env));
+async function setupTelegram(env, account, chatId, chatType, origin) {
+  const lines = ['⚙️ <b>Thiết lập bot</b>'];
+  const payload = { url: `${origin}/telegram/webhook`, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false };
+  const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  if (secret) payload.secret_token = secret;
+  const hook = await tgApi(env, 'setWebhook', payload);
+  lines.push(`${hook.ok ? '✅' : '❌'} Webhook nhận lệnh và nút bấm`);
+  if (!chatType || chatType === 'private') {
+    const menu = await tgApi(env, 'setChatMenuButton', {
+      chat_id: Number(chatId), menu_button: { type: 'web_app', text: 'AuditPro', web_app: { url: appUrl(env) } },
+    });
+    lines.push(`${menu.ok ? '✅' : '❌'} Nút AuditPro cạnh ô nhập tin nhắn`);
   }
-  if (data === 'overview') {
-    const s = await overviewScreen(env, schema);
-    return showScreen(env, chatId, messageId, s.text, s.keyboard);
-  }
-  if (data.startsWith('list:')) {
-    const s = await listScreen(env, schema, data.slice(5));
-    return showScreen(env, chatId, messageId, s.text, s.keyboard);
-  }
-  if (data.startsWith('detail|')) {
-    const parts = data.split('|');
-    const store = parts[1], id = parts.slice(2).join('|');
-    const rec = await getRecord(env, schema, store, id);
-    if (!rec) return showScreen(env, chatId, messageId, 'Không tìm thấy bản ghi này trên Cloud.', menuKeyboard(env));
-    const s = detailScreen(store, rec);
-    return showScreen(env, chatId, messageId, s.text, s.keyboard);
-  }
-  if (data.startsWith('auditfindings:')) {
-    const auditId = data.slice('auditfindings:'.length);
-    const all = await listRecords(env, schema, 'findings', 200);
-    const rows = all.filter((f) => String(f.audit_id || f.auditId || '') === auditId).slice(0, 10);
-    const lines = ['🔎 Phát hiện của cuộc kiểm toán này'];
-    if (!rows.length) lines.push('Chưa có phát hiện nào gắn với cuộc này trên Cloud.');
-    rows.forEach((r, i) => lines.push(`${i + 1}. ${shortText(recordTitle(r), 70)} [${r.risk || 'Chưa rõ'} • ${r.status || 'Chưa rõ'}]`));
-    const keyboard = { inline_keyboard: rows.map((r, i) => [btn(`${i + 1}. ${shortText(recordTitle(r), 42)}`, `detail|findings|${r.id}`)]) };
-    keyboard.inline_keyboard.push([btn('⬅️ Cuộc kiểm toán', 'list:audits'), btn('🏠 Menu', 'menu')]);
-    return showScreen(env, chatId, messageId, lines.join('\n'), keyboard);
-  }
-  if (data.startsWith('fs:')) {
-    const parts = data.split(':');
-    const rec = await updateFindingStatus(env, schema, parts.slice(2).join(':'), parts[1]);
-    const s = detailScreen('findings', rec);
-    return showScreen(env, chatId, messageId, `✅ Đã đổi trạng thái thành: ${rec.status}\nVào app bấm Pull để cập nhật.\n\n${s.text}`, s.keyboard);
-  }
-  if (data === 'backup:create') {
-    const dataObj = {};
-    for (const store of STORES) dataObj[store] = await listRecords(env, schema, store, 10000);
-    const b = await createBackup(env, schema, dataObj, 'Tạo từ Telegram', 4);
-    const s = await listScreen(env, schema, 'backups');
-    return showScreen(env, chatId, messageId, `✅ Đã tạo sao lưu ${b.id} gồm ${b.record_count} bản ghi.\n\n${s.text}`, s.keyboard);
-  }
-  if (data === 'hint:finding') {
-    return showScreen(env, chatId, messageId, '➕ Tạo phát hiện bằng cách gõ:\n/taophathien Nội dung phát hiện\n\nVí dụ: /taophathien Hóa đơn thiếu chữ ký phê duyệt', menuKeyboard(env));
-  }
-  if (data === 'hint:note') {
-    return showScreen(env, chatId, messageId, '📝 Ghi chú bằng cách gõ:\n/ghichu Nội dung ghi chú', menuKeyboard(env));
-  }
-  return showScreen(env, chatId, messageId, 'Chức năng này chưa có. Bấm Menu để chọn lại.', menuKeyboard(env));
+  const cmds = await tgApi(env, 'setMyCommands', { commands: [
+    { command: 'menu', description: 'Menu thao tác AuditPro' },
+    { command: 'app', description: 'Mở AuditPro trong Telegram' },
+    { command: 'link', description: 'Liên kết tài khoản bằng mã 6 số' },
+    { command: 'whoami', description: 'Tài khoản đang liên kết' },
+    { command: 'unlink', description: 'Hủy liên kết chat này' },
+    { command: 'tongquan', description: 'Tổng quan số liệu' },
+    { command: 'kiemtoan', description: 'Danh sách cuộc kiểm toán' },
+    { command: 'phathien', description: 'Danh sách phát hiện' },
+    { command: 'tailieu', description: 'Tài liệu và bằng chứng' },
+    { command: 'tim', description: 'Tìm kiếm dữ liệu' },
+    { command: 'taophathien', description: 'Tạo phát hiện nhanh' },
+    { command: 'ghichu', description: 'Lưu ghi chú nhanh' },
+    { command: 'backup', description: 'Xem bản sao lưu' },
+    { command: 'taobackup', description: 'Tạo backup ngay' },
+    { command: 'log', description: 'Nhật ký đồng bộ' },
+    { command: 'help', description: 'Hướng dẫn' },
+  ] });
+  lines.push(`${cmds.ok ? '✅' : '❌'} Danh sách lệnh khi gõ /`, '', 'Xong. Gõ /menu để thao tác.');
+  return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
 }
-async function handleTelegramUpdate(env, schema, update) {
-  const msg = update.message || update.edited_message || null;
-  const cb = update.callback_query || null;
-  const chatId = cb ? cb.message.chat.id : (msg && msg.chat ? msg.chat.id : null);
-  if (chatId === null || chatId === undefined) return;
-  const configuredChat = String(env.TELEGRAM_CHAT_ID || '').trim();
-  if (!configuredChat) {
-    await sendText(env, chatId, `Chưa cấu hình TELEGRAM_CHAT_ID.\nChat ID của cuộc trò chuyện này là: ${chatId}\nĐặt giá trị này vào Secret TELEGRAM_CHAT_ID trên Cloudflare rồi gõ /menu.`);
-    return;
+async function getLinkedAccount(env, chatId) {
+  const row = await env.DB.prepare(
+    `SELECT a.* FROM telegram_links l JOIN accounts a ON a.id = l.account_id
+     WHERE l.chat_id = ?`).bind(String(chatId)).first();
+  if (!row || row.disabled) return null;
+  return row;
+}
+async function routeTelegramCallback(env, account, data, chatType) {
+  if (data === 'menu') return menuScreen(env, chatType, account);
+  if (data === 'help') return helpScreen(env, chatType, account);
+  if (data === 'link_help') return menuScreen(env, chatType, null);
+  if (!account) return menuScreen(env, chatType, null);
+  if (data === 'overview') return overviewScreen(env, account);
+  if (data === 'audits') return listScreen(env, account, 'audits');
+  if (data === 'findings') return listScreen(env, account, 'findings');
+  if (data === 'documents') return listScreen(env, account, 'documents');
+  if (data === 'backups') return backupsScreen(env, account);
+  if (data === 'logs') return logsScreen(env, account);
+  if (data === 'search_help') return searchScreen(env, account, '');
+  if (data === 'toolong') {
+    return { text: 'Mã mục này quá dài cho nút bấm Telegram. Hãy mở AuditPro để xem mục đó.',
+      keyboard: { inline_keyboard: [menuRow()] } };
   }
-  if (String(chatId) !== configuredChat) return; // chat la: bo qua im lang
-  if (cb) {
-    try { await tg(env, 'answerCallbackQuery', { callback_query_id: cb.id }); } catch (_) {}
-    await handleCallback(env, schema, chatId, cb.message.message_id, String(cb.data || ''));
-    return;
+  if (data === 'backup_now') {
+    const b = await createSnapshotBackup(env, account, 'Tạo từ Telegram');
+    return backupsScreen(env, account, `✅ Đã tạo backup <code>${esc(b.id)}</code> gồm ${b.recordCount} bản ghi.`);
   }
-  if (!msg) return;
-  if (await handleTelegramFile(env, schema, chatId, msg)) return;
+  if (data.startsWith('af:')) return listScreen(env, account, 'findings', data.slice(3));
+  if (data.startsWith('fs:')) {
+    const rest = data.slice(3); const sep = rest.indexOf(':');
+    return updateFindingStatus(env, account, rest.slice(sep + 1), rest.slice(0, sep), chatType);
+  }
+  if (data.startsWith('v:')) {
+    const rest = data.slice(2); const sep = rest.indexOf(':');
+    const store = TG_CODE_STORE[rest.slice(0, sep)];
+    if (store) return detailScreen(env, account, store, rest.slice(sep + 1), chatType);
+  }
+  return menuScreen(env, chatType, account);
+}
+async function handleTelegram(request, env) {
+  await ensureSchema(env);
+  const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  if (secret) {
+    const got = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+    if (!timingSafeEqualStr(got, secret)) return new Response('Forbidden', { status: 403 });
+  }
+  let update;
+  try { update = await request.json(); } catch { return new Response('OK'); }
+  const origin = new URL(request.url).origin;
+
+  if (update.callback_query) {
+    const cq = update.callback_query; const cqMsg = cq.message || {};
+    const chatId = cqMsg.chat ? String(cqMsg.chat.id) : '';
+    const chatType = cqMsg.chat ? cqMsg.chat.type : '';
+    if (!chatId) {
+      await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id });
+      return new Response('OK');
+    }
+    const account = await getLinkedAccount(env, chatId);
+    await tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id });
+    try {
+      const screen = await routeTelegramCallback(env, account, String(cq.data || ''), chatType);
+      await editTelegramTo(env, chatId, cqMsg.message_id, screen.text, screen.keyboard);
+    } catch (err) {
+      await sendTelegramTo(env, chatId, '❌ Lỗi: ' + esc(err && err.message ? err.message : String(err)));
+    }
+    return new Response('OK');
+  }
+
+  const msg = update.message;
+  if (!msg || !msg.chat) return new Response('OK');
+  const chatId = String(msg.chat.id); const chatType = msg.chat.type || '';
   const text = String(msg.text || '').trim();
-  if (!text) return;
-  const firstSpace = text.indexOf(' ');
-  const rawCmd = (firstSpace === -1 ? text : text.slice(0, firstSpace)).toLowerCase();
-  const cmd = rawCmd.split('@')[0];
-  const arg = firstSpace === -1 ? '' : text.slice(firstSpace + 1).trim();
-  if (cmd === '/start' || cmd === '/menu' || cmd === '/help') {
-    await sendText(env, chatId,
-      '🤖 AUDITPRO\nChọn chức năng bên dưới, hoặc gửi ảnh/tài liệu vào đây để lưu bằng chứng lên Cloud.\n\nLệnh nhanh:\n/tongquan\n/cuockiemtoan\n/phathien\n/chungtu\n/taophathien Nội dung\n/ghichu Nội dung',
-      menuKeyboard(env));
-  } else if (cmd === '/setup') {
-    await tg(env, 'setMyCommands', { commands: [
-      { command: 'menu', description: 'Menu AuditPro' },
-      { command: 'tongquan', description: 'Tổng quan dữ liệu Cloud' },
-      { command: 'cuockiemtoan', description: 'Danh sách cuộc kiểm toán' },
-      { command: 'phathien', description: 'Danh sách phát hiện' },
-      { command: 'chungtu', description: 'Danh sách chứng từ' },
-      { command: 'taophathien', description: 'Tạo phát hiện mới' },
-      { command: 'ghichu', description: 'Thêm ghi chú' }
-    ] });
-    await sendText(env, chatId, '✅ Đã cài menu lệnh cho bot. Gõ /menu để dùng.', menuKeyboard(env));
-  } else if (cmd === '/tongquan') {
-    const s = await overviewScreen(env, schema);
-    await sendText(env, chatId, s.text, s.keyboard);
-  } else if (cmd === '/cuockiemtoan' || cmd === '/audits') {
-    const s = await listScreen(env, schema, 'audits');
-    await sendText(env, chatId, s.text, s.keyboard);
-  } else if (cmd === '/phathien' || cmd === '/findings') {
-    const s = await listScreen(env, schema, 'findings');
-    await sendText(env, chatId, s.text, s.keyboard);
-  } else if (cmd === '/chungtu' || cmd === '/tailieu' || cmd === '/documents') {
-    const s = await listScreen(env, schema, 'documents');
-    await sendText(env, chatId, s.text, s.keyboard);
-  } else if (cmd === '/saoluu' || cmd === '/backup') {
-    const s = await listScreen(env, schema, 'backups');
-    await sendText(env, chatId, s.text, s.keyboard);
-  } else if (cmd === '/taophathien') {
-    if (!arg) {
-      await sendText(env, chatId, 'Gõ theo mẫu:\n/taophathien Nội dung phát hiện', menuKeyboard(env));
-    } else {
-      const rec = await createFinding(env, schema, arg);
-      await sendText(env, chatId, `✅ Đã tạo phát hiện (trạng thái: Mở).\n${rec.title}\nVào app bấm Pull để kéo về máy.`,
-        { inline_keyboard: [[btn('🔎 Phát hiện', 'list:findings')], [btn('🏠 Menu', 'menu')]] });
+  const firstToken = (text.split(/\s+/)[0] || '');
+  const cmd = firstToken.startsWith('/') ? firstToken.split('@')[0].toLowerCase() : '';
+  const arg = text.slice(firstToken.length).trim();
+
+  try {
+    if (cmd === '/id') {
+      await sendTelegramTo(env, chatId, `Chat ID của bạn: <code>${esc(chatId)}</code>`);
+      return new Response('OK');
     }
-  } else if (cmd === '/ghichu') {
-    if (!arg) {
-      await sendText(env, chatId, 'Gõ theo mẫu:\n/ghichu Nội dung ghi chú', menuKeyboard(env));
-    } else {
-      await createNote(env, schema, arg);
-      await sendText(env, chatId, '✅ Đã lưu ghi chú lên Cloud. Vào app bấm Pull để kéo về máy.', menuKeyboard(env));
+    if (cmd === '/link' || cmd === '/lienket') {
+      const code = arg.replace(/\D/g, '');
+      if (!/^\d{6}$/.test(code)) {
+        await sendTelegramTo(env, chatId, 'Gõ /link kèm mã 6 số lấy trong AuditPro.\nVí dụ: <code>/link 123456</code>');
+        return new Response('OK');
+      }
+      const codeHash = await sha256Hex('link:' + code);
+      const row = await env.DB.prepare(
+        `SELECT c.account_id, a.username, a.display_name, a.disabled
+         FROM link_codes c JOIN accounts a ON a.id = c.account_id
+         WHERE c.code_hash = ? AND c.used_at IS NULL AND c.expires_at > ?`
+      ).bind(codeHash, nowISO()).first();
+      if (!row || row.disabled) {
+        await sendTelegramTo(env, chatId, '❌ Mã liên kết sai hoặc đã hết hạn. Tạo mã mới trong AuditPro.');
+        return new Response('OK');
+      }
+      const now = nowISO();
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO telegram_links (chat_id, account_id, telegram_user_id, telegram_username, linked_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id) DO UPDATE SET account_id = excluded.account_id,
+             telegram_user_id = excluded.telegram_user_id,
+             telegram_username = excluded.telegram_username, linked_at = excluded.linked_at`
+        ).bind(chatId, row.account_id, String((msg.from && msg.from.id) || ''),
+          String((msg.from && msg.from.username) || ''), now),
+        env.DB.prepare('UPDATE link_codes SET used_at = ? WHERE code_hash = ?').bind(now, codeHash),
+      ]);
+      await writeLog(env, row.account_id, 'telegram_link', `chat ${chatId}`);
+      const account = await getLinkedAccount(env, chatId);
+      const screen = menuScreen(env, chatType, account);
+      await sendTelegramTo(env, chatId,
+        `✅ Đã liên kết chat này với tài khoản <b>@${esc(row.username)}</b>.\n\n${screen.text}`, screen.keyboard);
+      return new Response('OK');
     }
-  } else {
-    await sendText(env, chatId, 'Tôi chưa hiểu lệnh này. Gõ /menu để xem chức năng, hoặc gửi ảnh/tài liệu để lưu bằng chứng.', menuKeyboard(env));
+    if (cmd === '/unlink') {
+      const account = await getLinkedAccount(env, chatId);
+      await env.DB.prepare('DELETE FROM telegram_links WHERE chat_id = ?').bind(chatId).run();
+      if (account) await writeLog(env, account.id, 'telegram_unlink', `chat ${chatId}`);
+      await sendTelegramTo(env, chatId, 'Đã hủy liên kết chat này. Bot không còn đọc được dữ liệu tài khoản từ chat này.');
+      return new Response('OK');
+    }
+
+    const account = await getLinkedAccount(env, chatId);
+    if (cmd === '/whoami') {
+      await sendTelegramTo(env, chatId, account
+        ? `Tài khoản đang liên kết: <b>${esc(account.display_name || account.username)}</b> (@${esc(account.username)})`
+        : 'Chat này chưa liên kết tài khoản. Gõ /menu để xem cách liên kết.');
+      return new Response('OK');
+    }
+    if (!account) {
+      if (msg.photo || msg.document) {
+        await sendTelegramTo(env, chatId, 'Chat này chưa liên kết tài khoản nên bot chưa lưu file. Gõ /menu để xem cách liên kết.');
+        return new Response('OK');
+      }
+      const screen = (cmd === '/help') ? helpScreen(env, chatType, null) : menuScreen(env, chatType, null);
+      await sendTelegramTo(env, chatId, screen.text, screen.keyboard);
+      return new Response('OK');
+    }
+
+    if (msg.photo || msg.document) {
+      await handleTelegramFile(env, account, msg, chatId);
+      return new Response('OK');
+    }
+    let screen;
+    if (cmd === '/start' || cmd === '/menu') screen = menuScreen(env, chatType, account);
+    else if (cmd === '/app') {
+      screen = { text: '📱 Bấm nút dưới để mở AuditPro ngay trong Telegram.',
+        keyboard: mainKeyboard(env, chatType, account) };
+    }
+    else if (cmd === '/setup') {
+      screen = account.role === 'admin'
+        ? await setupTelegram(env, account, chatId, chatType, origin)
+        : { text: 'Chỉ tài khoản admin mới chạy /setup.', keyboard: mainKeyboard(env, chatType, account) };
+    }
+    else if (cmd === '/help') screen = helpScreen(env, chatType, account);
+    else if (cmd === '/tongquan' || cmd === '/health') screen = await overviewScreen(env, account);
+    else if (cmd === '/stats') screen = await statsScreen(env, account);
+    else if (cmd === '/kiemtoan' || cmd === '/audits') screen = await listScreen(env, account, 'audits');
+    else if (cmd === '/phathien' || cmd === '/findings') screen = await listScreen(env, account, 'findings');
+    else if (cmd === '/tailieu' || cmd === '/documents') screen = await listScreen(env, account, 'documents');
+    else if (cmd === '/backup' || cmd === '/backups') screen = await backupsScreen(env, account);
+    else if (cmd === '/taobackup') {
+      const b = await createSnapshotBackup(env, account, 'Tạo từ Telegram');
+      screen = await backupsScreen(env, account, `✅ Đã tạo backup <code>${esc(b.id)}</code> gồm ${b.recordCount} bản ghi.`);
+    }
+    else if (cmd === '/log' || cmd === '/dongbo') screen = await logsScreen(env, account);
+    else if (cmd === '/tim' || cmd === '/search') screen = await searchScreen(env, account, arg);
+    else if (cmd === '/taophathien') screen = await createFindingScreen(env, account, arg, chatType);
+    else if (cmd === '/ghichu') screen = await createNoteScreen(env, account, arg);
+    else if (cmd) {
+      screen = { text: 'Lệnh chưa hỗ trợ. Gõ /menu để thao tác bằng nút bấm.',
+        keyboard: mainKeyboard(env, chatType, account) };
+    }
+    else if (text) screen = await searchScreen(env, account, text);
+    else screen = menuScreen(env, chatType, account);
+    await sendTelegramTo(env, chatId, screen.text, screen.keyboard);
+  } catch (err) {
+    await sendTelegramTo(env, chatId, '❌ Lỗi: ' + esc(err && err.message ? err.message : String(err)));
   }
+  return new Response('OK');
 }
 
-/* ---------------- API ---------------- */
-function base64ToBytes(b64) {
-  const clean = String(b64 || '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
-  const bin = atob(clean);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
+// ---------- Auth / Admin ----------
+async function handleBootstrap(request, env) {
+  if (!isAuthToken(request, env)) {
+    return jsonResp({ error: 'Sai AUTH_TOKEN. Chỉ dùng AUTH_TOKEN một lần để tạo admin đầu tiên.' }, 401, request, env);
+  }
+  const body = await readJson(request) || {};
+  const username = String(body.username || '').trim().toLowerCase();
+  const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
+  const password = String(body.password || '');
+  if (!validUsername(username)) return jsonResp({ error: 'Tên đăng nhập gồm 3-32 ký tự: chữ thường, số, dấu chấm, gạch dưới, gạch ngang.' }, 400, request, env);
+  if (!validPassword(password)) return jsonResp({ error: 'Mật khẩu phải từ 8 ký tự.' }, 400, request, env);
+  const pw = await hashPassword(password);
+  const id = randomId('usr'); const now = nowISO();
+  const res = await env.DB.prepare(
+    `INSERT INTO accounts (id, username, display_name, role, password_hash, password_salt,
+       password_iterations, must_change_password, disabled, created_by, created_at, updated_at)
+     SELECT ?, ?, ?, 'admin', ?, ?, ?, 0, 0, 'bootstrap', ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM accounts)`
+  ).bind(id, username, displayName, pw.hash, pw.salt, pw.iterations, now, now).run();
+  const changes = Number(res && res.meta && res.meta.changes) || 0;
+  if (!changes) return jsonResp({ error: 'Đã có tài khoản admin. Đường tạo admin đầu tiên đã khóa.' }, 409, request, env);
+  const account = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
+  const session = await createSession(env, id);
+  await writeLog(env, id, 'admin_bootstrap', username);
+  return jsonResp({ ok: true, token: session.token, expires_at: session.expires_at, user: publicUser(account) }, 201, request, env);
+}
+async function handleLogin(request, env) {
+  const body = await readJson(request) || {};
+  const username = String(body.username || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const attemptKey = await sha256Hex(`${username}|${ip}`);
+  const since = new Date(Date.now() - 15 * 60000).toISOString();
+  const fails = await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+  ).bind(attemptKey, since).first();
+  if (fails && Number(fails.c) >= 10) {
+    return jsonResp({ error: 'Đăng nhập sai quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
+  }
+  const account = validUsername(username)
+    ? await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first()
+    : null;
+  const ok = account ? await verifyPassword(password, account) : false;
+  await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, ?)')
+    .bind(attemptKey, nowISO(), ok ? 1 : 0).run();
+  if (!ok) return jsonResp({ error: 'Sai tên đăng nhập hoặc mật khẩu.' }, 401, request, env);
+  if (account.disabled) return jsonResp({ error: 'Tài khoản đã bị khóa. Liên hệ admin.' }, 403, request, env);
+  const now = nowISO();
+  await env.DB.prepare('UPDATE accounts SET last_login_at = ?, updated_at = ? WHERE id = ?')
+    .bind(now, now, account.id).run();
+  account.last_login_at = now;
+  const session = await createSession(env, account.id);
+  return jsonResp({ ok: true, token: session.token, expires_at: session.expires_at, user: publicUser(account) }, 200, request, env);
+}
+async function handleAdminUsers(request, env, account, path) {
+  if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới quản lý tài khoản.' }, 403, request, env);
+  if (request.method === 'GET' && path === '/api/admin/users') {
+    const res = await env.DB.prepare(
+      `SELECT id, username, display_name, role, must_change_password, disabled,
+              created_at, updated_at, last_login_at
+       FROM accounts ORDER BY role DESC, username ASC`).all();
+    return jsonResp({ ok: true, users: (res.results || []).map(publicUser) }, 200, request, env);
+  }
+  if (request.method === 'POST' && path === '/api/admin/users') {
+    const body = await readJson(request) || {};
+    const username = String(body.username || '').trim().toLowerCase();
+    const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
+    const password = String(body.password || '');
+    if (!validUsername(username)) return jsonResp({ error: 'Tên đăng nhập gồm 3-32 ký tự: chữ thường, số, dấu chấm, gạch dưới, gạch ngang.' }, 400, request, env);
+    if (!validPassword(password)) return jsonResp({ error: 'Mật khẩu tạm phải từ 8 ký tự.' }, 400, request, env);
+    const pw = await hashPassword(password);
+    const id = randomId('usr'); const now = nowISO();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO accounts (id, username, display_name, role, password_hash, password_salt,
+           password_iterations, must_change_password, disabled, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, 'user', ?, ?, ?, 1, 0, ?, ?, ?)`
+      ).bind(id, username, displayName, pw.hash, pw.salt, pw.iterations, account.id, now, now).run();
+    } catch (err) {
+      if (String(err && err.message).includes('UNIQUE')) {
+        return jsonResp({ error: 'Tên đăng nhập đã tồn tại.' }, 409, request, env);
+      }
+      throw err;
+    }
+    const created = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
+    await writeLog(env, account.id, 'admin_create_user', username);
+    return jsonResp({ ok: true, user: publicUser(created) }, 201, request, env);
+  }
+  const m = path.match(/^\/api\/admin\/users\/([^/]+)(\/reset-password)?$/);
+  if (!m) return jsonResp({ error: 'Endpoint quản trị không tồn tại.' }, 404, request, env);
+  const targetId = decodeURIComponent(m[1]);
+  const target = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(targetId).first();
+  if (!target) return jsonResp({ error: 'Không tìm thấy tài khoản.' }, 404, request, env);
+  if (request.method === 'POST' && m[2]) {
+    if (target.id === account.id) return jsonResp({ error: 'Admin tự đổi mật khẩu trong phần Tài khoản.' }, 400, request, env);
+    const body = await readJson(request) || {};
+    const password = String(body.password || '');
+    if (!validPassword(password)) return jsonResp({ error: 'Mật khẩu tạm phải từ 8 ký tự.' }, 400, request, env);
+    const pw = await hashPassword(password); const now = nowISO();
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE accounts SET password_hash = ?, password_salt = ?, password_iterations = ?,
+           must_change_password = 1, updated_at = ? WHERE id = ?`
+      ).bind(pw.hash, pw.salt, pw.iterations, now, targetId),
+      env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId),
+    ]);
+    await writeLog(env, account.id, 'admin_reset_password', target.username);
+    return jsonResp({ ok: true, user: publicUser({ ...target, must_change_password: 1 }) }, 200, request, env);
+  }
+  if (request.method === 'PATCH' && !m[2]) {
+    const body = await readJson(request) || {};
+    const displayName = body.display_name === undefined
+      ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
+    const disabled = body.disabled === undefined ? Boolean(target.disabled) : Boolean(body.disabled);
+    if (target.id === account.id && disabled) {
+      return jsonResp({ error: 'Không tự khóa tài khoản admin đang đăng nhập.' }, 400, request, env);
+    }
+    const now = nowISO();
+    const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, disabled = ?, updated_at = ? WHERE id = ?')
+      .bind(displayName || target.username, disabled ? 1 : 0, now, targetId)];
+    if (disabled) stmts.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId));
+    await env.DB.batch(stmts);
+    await writeLog(env, account.id, disabled ? 'admin_disable_user' : 'admin_update_user', target.username);
+    const updated = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(targetId).first();
+    return jsonResp({ ok: true, user: publicUser(updated) }, 200, request, env);
+  }
+  return jsonResp({ error: 'Endpoint quản trị không tồn tại.' }, 404, request, env);
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+    }
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    try {
-      if (request.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: corsHeaders(request, env) });
-      }
-      if (path === '/health' && request.method === 'GET') {
-        return jsonResp({
-          ok: true, service: 'auditpro-backend', version: VERSION,
-          stores: STORES.length, telegram: tgConfigured(env), time: nowISO()
-        }, 200, request, env);
-      }
-      if (path === '/telegram/webhook' && request.method === 'POST') {
-        const secret = String(env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-        if (secret && !timingSafeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '', secret)) {
-          return jsonResp({ ok: false, error: 'Sai webhook secret.' }, 401, request, env);
-        }
-        const update = await readJson(request);
-        try {
-          const schema = await ensureSchema(env);
-          await handleTelegramUpdate(env, schema, update);
-        } catch (err) {
-          const chatId = String(env.TELEGRAM_CHAT_ID || '').trim();
-          if (chatId && env.TELEGRAM_BOT_TOKEN) {
-            try { await sendText(env, chatId, '⚠️ Lỗi xử lý: ' + (err && err.message ? err.message : String(err))); } catch (_) {}
-          }
-        }
-        return jsonResp({ ok: true }, 200, request, env);
-      }
-      if (!path.startsWith('/api/')) {
-        return jsonResp({ ok: false, error: 'Endpoint không tồn tại.' }, 404, request, env);
-      }
-      if (!String(env.AUTH_TOKEN || '').trim()) {
-        return jsonResp({ ok: false, error: 'Worker chưa cấu hình AUTH_TOKEN.' }, 500, request, env);
-      }
-      if (!isAuthorized(request, env)) {
-        return jsonResp({ ok: false, error: 'Sai hoặc thiếu AUTH_TOKEN.' }, 401, request, env);
-      }
-      const schema = await ensureSchema(env);
+    const path = url.pathname;
 
-      if (path === '/api/telegram/set-webhook' && request.method === 'POST') {
-        const body = await readJson(request);
-        const webhookUrl = String(body.url || `${url.origin}/telegram/webhook`).trim();
+    if (request.method === 'GET' && path === '/health') {
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.0', stores: 13,
+        auth: 'admin-created-accounts', registration: false,
+        telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
+    }
+    if (request.method === 'POST' && path === '/telegram/webhook') {
+      return handleTelegram(request, env);
+    }
+
+    const cl = Number(request.headers.get('Content-Length') || 0);
+    if (cl > MAX_BODY_BYTES) {
+      return jsonResp({ error: 'Payload vượt quá giới hạn 25MB.' }, 413, request, env);
+    }
+
+    try {
+      await ensureSchema(env);
+
+      if (request.method === 'POST' && path === '/api/auth/bootstrap') return handleBootstrap(request, env);
+      if (request.method === 'POST' && path === '/api/auth/login') return handleLogin(request, env);
+      if (path === '/api/auth/register') {
+        return jsonResp({ error: 'AuditPro không có đăng ký. Admin tạo tài khoản cho người dùng.' }, 403, request, env);
+      }
+
+      // Thao tac webhook ky thuat: admin session hoac AUTH_TOKEN.
+      const telegramOps = path === '/api/telegram/set-webhook' || path === '/api/telegram/info';
+      let account = await getSessionAccount(request, env);
+      if (!account && telegramOps && isAuthToken(request, env)) {
+        account = { id: 'legacy', username: 'admin-token', role: 'admin', must_change_password: 0 };
+      }
+      if (!account) {
+        return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
+      }
+
+      if (request.method === 'GET' && path === '/api/auth/me') {
+        const links = await env.DB.prepare('SELECT COUNT(*) AS c FROM telegram_links WHERE account_id = ?')
+          .bind(account.id).first();
+        return jsonResp({ ok: true, user: publicUser(account), telegram_linked: Boolean(links && links.c) },
+          200, request, env);
+      }
+      if (request.method === 'POST' && path === '/api/auth/logout') {
+        const tokenHash = await sha256Hex(bearerToken(request));
+        await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+        return jsonResp({ ok: true }, 200, request, env);
+      }
+      if (request.method === 'POST' && path === '/api/auth/change-password') {
+        const body = await readJson(request) || {};
+        const current = String(body.current_password || '');
+        const next = String(body.new_password || '');
+        if (!validPassword(next)) return jsonResp({ error: 'Mật khẩu mới phải từ 8 ký tự.' }, 400, request, env);
+        if (current === next) return jsonResp({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' }, 400, request, env);
+        const full = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(account.id).first();
+        if (!full || !(await verifyPassword(current, full))) {
+          return jsonResp({ error: 'Mật khẩu hiện tại không đúng.' }, 401, request, env);
+        }
+        const pw = await hashPassword(next); const now = nowISO();
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE accounts SET password_hash = ?, password_salt = ?, password_iterations = ?,
+               must_change_password = 0, updated_at = ? WHERE id = ?`
+          ).bind(pw.hash, pw.salt, pw.iterations, now, account.id),
+          env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(account.id),
+        ]);
+        const session = await createSession(env, account.id);
+        full.must_change_password = 0;
+        await writeLog(env, account.id, 'change_password', account.username);
+        return jsonResp({ ok: true, token: session.token, expires_at: session.expires_at, user: publicUser(full) },
+          200, request, env);
+      }
+      if (account.must_change_password) {
+        return jsonResp({ error: 'Phải đổi mật khẩu tạm trước khi dùng dữ liệu.', code: 'MUST_CHANGE_PASSWORD' },
+          403, request, env);
+      }
+
+      if (path.startsWith('/api/admin/')) return handleAdminUsers(request, env, account, path);
+
+      // --- Telegram theo tai khoan ---
+      if (request.method === 'POST' && path === '/api/telegram/link-code') {
+        const now = new Date();
+        await env.DB.prepare('DELETE FROM link_codes WHERE account_id = ? OR expires_at <= ? OR used_at IS NOT NULL')
+          .bind(account.id, now.toISOString()).run();
+        let code = ''; let codeHash = '';
+        for (let i = 0; i < 20; i++) {
+          code = String(Math.floor(100000 + Math.random() * 900000));
+          codeHash = await sha256Hex('link:' + code);
+          const exists = await env.DB.prepare('SELECT code_hash FROM link_codes WHERE code_hash = ?')
+            .bind(codeHash).first();
+          if (!exists) break;
+          code = '';
+        }
+        if (!code) return jsonResp({ error: 'Không tạo được mã liên kết, thử lại.' }, 500, request, env);
+        const expires = new Date(now.getTime() + 10 * 60000).toISOString();
+        await env.DB.prepare(
+          'INSERT INTO link_codes (code_hash, account_id, expires_at, used_at, created_at) VALUES (?, ?, ?, NULL, ?)'
+        ).bind(codeHash, account.id, expires, now.toISOString()).run();
+        return jsonResp({ ok: true, code, expires_at: expires, command: `/link ${code}` }, 201, request, env);
+      }
+      if (request.method === 'DELETE' && path === '/api/telegram/link') {
+        await env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(account.id).run();
+        await writeLog(env, account.id, 'telegram_unlink_all', account.username);
+        return jsonResp({ ok: true }, 200, request, env);
+      }
+      if (request.method === 'GET' && path === '/api/telegram/test') {
+        const links = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
+          .bind(account.id).all();
+        if (!(links.results || []).length) {
+          return jsonResp({ ok: false, error: 'Tài khoản chưa liên kết Telegram.' }, 409, request, env);
+        }
+        let sent = false;
+        for (const r of links.results) {
+          sent = await sendTelegramTo(env, r.chat_id,
+            `✅ <b>AuditPro</b> đã kết nối Telegram cho tài khoản @${esc(account.username)}.`) || sent;
+        }
+        return jsonResp({ ok: sent }, sent ? 200 : 502, request, env);
+      }
+      if (request.method === 'POST' && path === '/api/telegram') {
+        const body = await readJson(request) || {};
+        const text = String(body.text || '').trim().slice(0, 4000);
+        if (!text) return jsonResp({ ok: false, error: 'Nội dung báo cáo trống.' }, 400, request, env);
+        const links = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
+          .bind(account.id).all();
+        if (!(links.results || []).length) {
+          return jsonResp({ ok: false, error: 'Tài khoản chưa liên kết Telegram.' }, 409, request, env);
+        }
+        let sent = 0;
+        for (const r of links.results) {
+          const data = await tgApi(env, 'sendMessage', {
+            chat_id: r.chat_id, text, link_preview_options: { is_disabled: true },
+          });
+          if (data && data.ok) sent++;
+        }
+        return jsonResp({ ok: sent > 0, sent }, sent ? 200 : 502, request, env);
+      }
+      if (request.method === 'POST' && path === '/api/telegram/set-webhook') {
+        if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới cài webhook.' }, 403, request, env);
+        const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+        if (!token) return jsonResp({ error: 'Thiếu TELEGRAM_BOT_TOKEN.' }, 400, request, env);
+        const webhookUrl = `${url.origin}/telegram/webhook`;
         const payload = { url: webhookUrl, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false };
-        const secret = String(env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+        const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
         if (secret) payload.secret_token = secret;
-        const result = await tg(env, 'setWebhook', payload);
-        return jsonResp({ ok: true, webhook_url: webhookUrl, result }, 200, request, env);
+        const data = await tgApi(env, 'setWebhook', payload);
+        return jsonResp({ ok: Boolean(data.ok), webhook: webhookUrl, telegram: data }, data.ok ? 200 : 502, request, env);
       }
-      if (path === '/api/telegram/info' && request.method === 'GET') {
-        const me = await tg(env, 'getMe', {});
-        const info = await tg(env, 'getWebhookInfo', {});
-        return jsonResp({ ok: true, bot: me.username || '', has_chat_id: Boolean(String(env.TELEGRAM_CHAT_ID || '').trim()), webhook: info }, 200, request, env);
+      if (request.method === 'GET' && path === '/api/telegram/info') {
+        if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới xem thông tin bot.' }, 403, request, env);
+        const [me, hook] = await Promise.all([tgApi(env, 'getMe', {}), tgApi(env, 'getWebhookInfo', {})]);
+        return jsonResp({ ok: true, bot: me.result || null, webhook: hook.result || null }, 200, request, env);
       }
-      if (path === '/api/telegram/test' && request.method === 'POST') {
-        if (!tgConfigured(env)) return jsonResp({ ok: false, error: 'Chưa cấu hình TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.' }, 400, request, env);
-        await sendText(env, String(env.TELEGRAM_CHAT_ID).trim(), '✅ AuditPro kết nối Telegram thành công. Gõ /menu để dùng.', menuKeyboard(env));
-        return jsonResp({ ok: true }, 200, request, env);
-      }
-      if (path === '/api/telegram' && request.method === 'POST') {
-        if (!tgConfigured(env)) return jsonResp({ ok: false, error: 'Chưa cấu hình TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.' }, 400, request, env);
+
+      // --- Backup theo tai khoan ---
+      if (request.method === 'POST' && path === '/api/backup') {
         const body = await readJson(request);
-        const text = String(body.text || body.message || [body.title, body.body].filter(Boolean).join('\n') || '').trim();
-        if (!text) return jsonResp({ ok: false, error: 'Thiếu nội dung text.' }, 400, request, env);
-        await sendText(env, String(env.TELEGRAM_CHAT_ID).trim(), text.slice(0, 4000), null);
-        return jsonResp({ ok: true }, 200, request, env);
-      }
-      if (path === '/api/sync/push' && request.method === 'POST') {
-        const body = await readJson(request);
-        const items = Array.isArray(body.items) ? body.items : [];
-        if (items.length > 500) return jsonResp({ ok: false, error: 'Mỗi lượt Push tối đa 500 bản ghi.' }, 400, request, env);
-        const stmts = [];
-        for (const item of items) {
-          if (!item || !STORE_SET.has(item.store) || !item.id || !item.data || typeof item.data !== 'object') continue;
-          stmts.push(await upsertRecord(
-            env, schema, item.store, String(item.id), item.data,
-            String(item.updated_at || item.data.updated_at || nowISO()),
-            Boolean(item.deleted || item.data._deleted)
-          ));
+        if (!body) return jsonResp({ error: 'JSON không hợp lệ.' }, 400, request, env);
+        const dataObj = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : body;
+        if (!dataObj || !Array.isArray(dataObj.audits) || !Array.isArray(dataObj.findings)) {
+          return jsonResp({ error: 'Backup thiếu mảng audits hoặc findings.' }, 400, request, env);
         }
-        if (stmts.length) await env.DB.batch(stmts);
-        return jsonResp({ ok: true, upserted: stmts.length, server_time: nowISO() }, 200, request, env);
-      }
-      if (path === '/api/sync/pull' && request.method === 'GET') {
-        const since = String(url.searchParams.get('since') || '1970-01-01T00:00:00.000Z');
-        const res = await env.DB.prepare(
-          `SELECT store, id, data, updated_at, deleted FROM records
-           WHERE updated_at > ?${accountWhere(schema)} ORDER BY updated_at ASC LIMIT 5000`
-        ).bind(since).all();
-        const items = [];
-        for (const row of res.results || []) {
-          const data = parseData(row);
-          if (!data) continue;
-          items.push({ store: row.store, id: row.id, data, updated_at: row.updated_at, deleted: Boolean(row.deleted) });
-        }
-        const serverTime = items.length ? items[items.length - 1].updated_at
-          : (since.startsWith('1970-') ? nowISO() : since);
-        return jsonResp({ ok: true, items, server_time: serverTime }, 200, request, env);
-      }
-      if (path === '/api/backup' && request.method === 'POST') {
-        const body = await readJson(request);
-        if (!body.data || typeof body.data !== 'object') {
-          return jsonResp({ ok: false, error: 'Thiếu dữ liệu sao lưu.' }, 400, request, env);
-        }
-        const b = await createBackup(env, schema, body.data, body.note, body.schema_version);
-        return jsonResp({ ok: true, ...b }, 200, request, env);
-      }
-      if (path === '/api/backups' && request.method === 'GET') {
-        return jsonResp({ ok: true, backups: await listBackups(env, schema) }, 200, request, env);
-      }
-      if (path.startsWith('/api/backup/') && request.method === 'GET') {
-        const id = decodeURIComponent(path.slice('/api/backup/'.length));
-        const row = await env.DB.prepare('SELECT * FROM backups WHERE id = ?').bind(id).first();
-        if (!row) return jsonResp({ ok: false, error: 'Không tìm thấy bản sao lưu.' }, 404, request, env);
-        let dataText = row.data || '';
-        if (!dataText && row.r2_key) {
-          const obj = await env.FILES.get(row.r2_key);
-          if (obj) dataText = await obj.text();
-        }
-        if (!dataText) return jsonResp({ ok: false, error: 'Bản sao lưu không có dữ liệu.' }, 404, request, env);
-        let data;
-        try { data = JSON.parse(dataText); } catch (_) {
-          return jsonResp({ ok: false, error: 'Dữ liệu sao lưu bị hỏng.' }, 500, request, env);
-        }
-        return jsonResp({
-          ok: true, id: row.id, created_at: row.created_at,
-          record_count: Number(row.record_count) || 0,
-          checksum_sha256: row.checksum_sha256 || '', data
-        }, 200, request, env);
-      }
-      if (path === '/api/files/upload' && request.method === 'POST') {
-        const body = await readJson(request);
-        const name = safeFileName(body.name || 'evidence_file');
-        const contentType = String(body.contentType || body.content_type || 'application/octet-stream');
-        if (!body.base64) return jsonResp({ ok: false, error: 'Thiếu dữ liệu file (base64).' }, 400, request, env);
-        const bytes = base64ToBytes(body.base64);
-        const key = `evidence/${nowISO().slice(0, 10)}/${uid('file')}-${name}`;
-        await env.FILES.put(key, bytes, { httpMetadata: { contentType } });
-        return jsonResp({ ok: true, key, name, size: bytes.byteLength }, 200, request, env);
-      }
-      if (path.startsWith('/api/files/') && request.method === 'GET') {
-        const key = decodeURIComponent(path.slice('/api/files/'.length));
-        if (!key || key.includes('..')) return jsonResp({ ok: false, error: 'Khóa file không hợp lệ.' }, 400, request, env);
-        const obj = await env.FILES.get(key);
-        if (!obj) return jsonResp({ ok: false, error: 'Không tìm thấy file.' }, 404, request, env);
-        const ct = (obj.httpMetadata && obj.httpMetadata.contentType) || 'application/octet-stream';
-        return new Response(obj.body, {
-          status: 200,
-          headers: { 'Content-Type': ct, ...corsHeaders(request, env) }
+        const clean = {};
+        let recordCount = 0;
+        ALLOWED_STORES.forEach((s) => {
+          clean[s] = Array.isArray(dataObj[s]) ? dataObj[s] : [];
+          recordCount += clean[s].length;
         });
+        const serialized = JSON.stringify(clean);
+        const checksum = await sha256Hex(serialized);
+        const now = nowISO();
+        const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}`;
+        const r2Key = `backups/${account.id}/${id}.json`;
+        await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+        await env.DB.prepare(
+          'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(id, account.id, Number(body.schema_version) || 4, checksum, recordCount, r2Key,
+          String(body.note || '').slice(0, 200), now).run();
+        await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi`);
+        await notifyAccount(ctx, env, account.id,
+          `✅ <b>AuditPro Backup</b>\nTài khoản: @${esc(account.username)}\nID: <code>${esc(id)}</code>\nBản ghi: <b>${recordCount}</b>\n${esc(now)}`);
+        return jsonResp({ ok: true, id, checksum_sha256: checksum, record_count: recordCount, created_at: now },
+          201, request, env);
       }
-      return jsonResp({ ok: false, error: 'Endpoint không tồn tại.' }, 404, request, env);
+      if (request.method === 'GET' && path === '/api/backups') {
+        const res = await env.DB.prepare(
+          `SELECT id, schema_version, checksum_sha256, record_count, note, created_at
+           FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 50`
+        ).bind(account.id).all();
+        return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
+      }
+      if (request.method === 'GET' && path.startsWith('/api/backup/')) {
+        const id = decodeURIComponent(path.slice('/api/backup/'.length));
+        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?')
+          .bind(id, account.id).first();
+        if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        const obj = await env.FILES.get(meta.r2_key);
+        if (!obj) return jsonResp({ error: 'File sao lưu trên R2 không tồn tại.' }, 404, request, env);
+        const text = await obj.text();
+        const actualSha = await sha256Hex(text);
+        if (actualSha !== meta.checksum_sha256) {
+          await notifyAccount(ctx, env, account.id,
+            `🚨 <b>Cảnh báo toàn vẹn backup</b>\nID: <code>${esc(id)}</code>\nSHA-256 không khớp!`);
+          return jsonResp({ error: 'Cảnh báo toàn vẹn: SHA-256 không khớp!' }, 500, request, env);
+        }
+        return jsonResp({ ok: true, id: meta.id, schema_version: meta.schema_version,
+          checksum_sha256: actualSha, record_count: meta.record_count,
+          created_at: meta.created_at, data: JSON.parse(text) }, 200, request, env);
+      }
+
+      // --- Sync theo tai khoan ---
+      if (request.method === 'POST' && path === '/api/sync/push') {
+        const body = await readJson(request) || {};
+        const items = Array.isArray(body.items) ? body.items : [];
+        if (!items.length) return jsonResp({ ok: true, upserted: 0, server_time: nowISO() }, 200, request, env);
+        if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
+        const now = nowISO(); const stmts = [];
+        for (const it of items) {
+          if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
+            return jsonResp({ error: `Store hoặc id không hợp lệ: ${it && it.store}/${it && it.id}` }, 400, request, env);
+          }
+          const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
+          const updatedAt = String(it.updated_at || rec.updated_at || now);
+          const deleted = it.deleted ? 1 : 0;
+          const auditId = String(rec.audit_id || rec.auditId || '');
+          stmts.push(env.DB.prepare(
+            `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, store, id) DO UPDATE SET
+               audit_id = excluded.audit_id, data = excluded.data,
+               updated_at = excluded.updated_at, deleted = excluded.deleted
+             WHERE excluded.updated_at >= records.updated_at`
+          ).bind(account.id, it.store, String(it.id), auditId, JSON.stringify(rec), updatedAt, deleted));
+        }
+        await env.DB.batch(stmts);
+        await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi`);
+        return jsonResp({ ok: true, upserted: stmts.length, server_time: now }, 200, request, env);
+      }
+      if (request.method === 'GET' && path === '/api/sync/pull') {
+        const since = url.searchParams.get('since') || '1970-01-01T00:00:00.000Z';
+        const storeFilter = url.searchParams.get('store') || '';
+        let res;
+        if (storeFilter) {
+          if (!ALLOWED_STORES.has(storeFilter)) return jsonResp({ error: 'Tên store không hợp lệ.' }, 400, request, env);
+          res = await env.DB.prepare(
+            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND store = ? AND updated_at > ? ORDER BY updated_at ASC'
+          ).bind(account.id, storeFilter, since).all();
+        } else {
+          res = await env.DB.prepare(
+            'SELECT store, id, data, updated_at, deleted FROM records WHERE account_id = ? AND updated_at > ? ORDER BY updated_at ASC'
+          ).bind(account.id, since).all();
+        }
+        const items = (res.results || []).map((r) => ({
+          store: r.store, id: r.id, data: parseRecordData(r),
+          updated_at: r.updated_at, deleted: Boolean(r.deleted),
+        }));
+        return jsonResp({ ok: true, count: items.length, server_time: nowISO(), items }, 200, request, env);
+      }
+
+      // --- Files R2 theo tai khoan ---
+      if (request.method === 'POST' && path === '/api/files/upload') {
+        const body = await readJson(request) || {};
+        const name = safeFileName(body.name);
+        const contentType = String(body.contentType || 'application/octet-stream');
+        const b64 = String(body.base64 || '');
+        if (!b64) return jsonResp({ error: 'Thiếu dữ liệu file base64.' }, 400, request, env);
+        let bin;
+        try { bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)); }
+        catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
+        const key = `evidence/${account.id}/${Date.now()}_${name}`;
+        await env.FILES.put(key, bin, { httpMetadata: { contentType } });
+        await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
+        await notifyAccount(ctx, env, account.id,
+          `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
+        return jsonResp({ ok: true, key, size: bin.length }, 201, request, env);
+      }
+      if (request.method === 'GET' && path.startsWith('/api/files/')) {
+        const key = decodeURIComponent(path.slice('/api/files/'.length));
+        if (!key.startsWith(`evidence/${account.id}/`)) {
+          return jsonResp({ error: 'Không tìm thấy file trong tài khoản này.' }, 404, request, env);
+        }
+        const obj = await env.FILES.get(key);
+        if (!obj) return jsonResp({ error: 'Không tìm thấy file.' }, 404, request, env);
+        const ct = (obj.httpMetadata && obj.httpMetadata.contentType) || 'application/octet-stream';
+        return new Response(obj.body, { status: 200, headers: { 'Content-Type': ct, ...corsHeaders(request, env) } });
+      }
+
+      return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
     } catch (err) {
-      return jsonResp({ ok: false, error: 'Lỗi server: ' + (err && err.message ? err.message : String(err)) }, 500, request, env);
+      return jsonResp({ error: 'Lỗi server: ' + (err && err.message ? err.message : String(err)) }, 500, request, env);
     }
   }
 };
