@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.8 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.9 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -119,8 +119,11 @@ function publicUser(a) {
 function validUsername(u) { return /^[a-z0-9][a-z0-9._-]{2,31}$/.test(String(u || '')); }
 function validPassword(p) { return String(p || '').length >= 8 && String(p || '').length <= 128; }
 
+const ALLOWED_PRAGMA_TABLES = new Set(['accounts', 'sessions', 'records', 'backups', 'sync_log', 'blobs', 'telegram_links', 'telegram_link_codes', 'ai_usage', 'audit_logs', 'settings', 'sync_meta']);
 async function tableColumns(env, table) {
-  const res = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  const t = String(table || '').trim();
+  if (!ALLOWED_PRAGMA_TABLES.has(t)) throw new Error('Invalid table name for PRAGMA table_info');
+  const res = await env.DB.prepare(`PRAGMA table_info(${t})`).all();
   return (res.results || []).map((r) => r.name);
 }
 async function ensureSchema(env) {
@@ -1426,7 +1429,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.8 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.9 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1567,7 +1570,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.8', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.9', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1962,7 +1965,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.8 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.9 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
