@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.3.0 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.3 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -386,7 +386,8 @@ function mainKeyboard(env, chatType, account) {
   rows.push([btn('📊 Tổng quan', 'overview'), btn('🗂 Cuộc kiểm toán', 'audits')]);
   rows.push([btn('⚠️ Phát hiện', 'findings'), btn('📁 Tài liệu', 'documents')]);
   rows.push([btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký đồng bộ', 'logs')]);
-  rows.push([btn('🔎 Tìm kiếm', 'search_help'), btn('❓ Hướng dẫn', 'help')]);
+  rows.push([btn('🤖 Hỏi AI', 'ai_help'), btn('🔎 Tìm kiếm', 'search_help')]);
+  rows.push([btn('❓ Hướng dẫn', 'help')]);
   return { inline_keyboard: rows };
 }
 function menuScreen(env, chatType, account) {
@@ -409,7 +410,8 @@ function helpScreen(env, chatType, account) {
       '/phathien — danh sách phát hiện', '/tailieu — tài liệu, bằng chứng',
       '/tim <b>từ khóa</b> — tìm dữ liệu của tài khoản, hoặc nhắn thẳng từ khóa',
       '/taophathien <b>nội dung</b> — tạo phát hiện nhanh', '/ghichu <b>nội dung</b> — lưu ghi chú nhanh',
-      '/backup — xem bản sao lưu', '/taobackup — tạo backup ngay', '/log — nhật ký đồng bộ', '',
+      '/backup — xem bản sao lưu', '/taobackup — tạo backup ngay', '/log — nhật ký đồng bộ',
+      '/ai <b>câu hỏi</b> — hỏi AI kế toán/kiểm toán kèm số liệu tài khoản', '',
       'Gửi ảnh hoặc file vào đây để lưu bằng chứng vào đúng tài khoản.');
   } else {
     lines.push('', 'Chưa liên kết thì bot không đọc được dữ liệu nào.');
@@ -699,6 +701,49 @@ async function handleTelegramFile(env, account, msg, chatId) {
     { inline_keyboard: [[btn('📁 Tài liệu', 'documents')], menuRow()] });
   return true;
 }
+async function aiScreen(env, account, question) {
+  const q = String(question || '').trim().slice(0, 2000);
+  if (!q) {
+    return { text: '🤖 Gõ /ai kèm câu hỏi, ví dụ:\n<code>/ai Hóa đơn đầu vào 6 triệu trả tiền mặt có được khấu trừ GTGT không?</code>',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const providers = getCloudAiProviders(env).filter((p) => p.configured);
+  if (!providers.length) {
+    return { text: '❌ Chưa gắn API Key AI nào trong Cloudflare Worker Secrets (GEMINI_API_KEY, GROQ_API_KEY hoặc KILO_API_KEY).',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  let ctxLines = [];
+  try {
+    const counts = await env.DB.prepare(
+      "SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' GROUP BY store"
+    ).bind(account.id).all();
+    ctxLines.push('Số bản ghi theo kho: ' + (counts.results || []).map((r) => `${r.store}=${r.c}`).join(', '));
+    for (const store of ['audits', 'findings']) {
+      const rows = await env.DB.prepare(
+        'SELECT id, data FROM records WHERE account_id = ? AND store = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 5'
+      ).bind(account.id, store).all();
+      const titles = (rows.results || []).map((r) => shortText(recordTitle(r, parseRecordData(r)), 100));
+      if (titles.length) ctxLines.push(`${store} gần nhất: ` + titles.join(' | '));
+    }
+  } catch (_) {}
+  const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. Không bịa điều khoản/thông tư; nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
+  const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
+  let lastErr = null;
+  for (const p of providers) {
+    try {
+      const text = await callCloudAiProvider(env, {
+        provider: p.provider, model: p.default_model, system, userText,
+        imagesBase64: [], maxTokens: 1200, temperature: 0.2,
+      });
+      if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
+      await writeLog(env, account.id, 'telegram_ai', `${p.provider}/${p.default_model}: ${q.slice(0, 120)}`);
+      return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,
+        keyboard: { inline_keyboard: [[btn('🤖 Hỏi tiếp: gõ /ai ...', 'ai_help')], menuRow()] } };
+    } catch (err) { lastErr = err; }
+  }
+  return { text: '❌ AI không phản hồi: ' + esc(lastErr && lastErr.message ? lastErr.message : String(lastErr || 'lỗi không rõ')),
+    keyboard: { inline_keyboard: [menuRow()] } };
+}
 async function setupTelegram(env, account, chatId, chatType, origin) {
   const lines = ['⚙️ <b>Thiết lập bot</b>'];
   const secret = (env.TELEGRAM_WEBHOOK_SECRET || '').trim();
@@ -730,6 +775,7 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
     { command: 'backup', description: 'Xem bản sao lưu' },
     { command: 'taobackup', description: 'Tạo backup ngay' },
     { command: 'log', description: 'Nhật ký đồng bộ' },
+    { command: 'ai', description: 'Hỏi AI kế toán/kiểm toán' },
     { command: 'help', description: 'Hướng dẫn' },
   ] });
   lines.push(`${cmds.ok ? '✅' : '❌'} Danh sách lệnh khi gõ /`, '', 'Xong. Gõ /menu để thao tác.');
@@ -737,7 +783,8 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
 }
 async function getLinkedAccount(env, chatId) {
   const row = await env.DB.prepare(
-    `SELECT a.* FROM telegram_links l JOIN accounts a ON a.id = l.account_id
+    `SELECT a.*, l.telegram_user_id AS telegram_user_id, l.telegram_username AS telegram_username
+     FROM telegram_links l JOIN accounts a ON a.id = l.account_id
      WHERE l.chat_id = ?`).bind(String(chatId)).first();
   if (!row || row.disabled) return null;
   return row;
@@ -754,6 +801,7 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data === 'backups') return backupsScreen(env, account);
   if (data === 'logs') return logsScreen(env, account);
   if (data === 'search_help') return searchScreen(env, account, '');
+  if (data === 'ai_help') return { text: '🤖 Gõ /ai kèm câu hỏi, ví dụ:\n<code>/ai Hóa đơn đầu vào 6 triệu trả tiền mặt có được khấu trừ GTGT không?</code>', keyboard: { inline_keyboard: [menuRow()] } };
   if (data === 'toolong') {
     return { text: 'Mã mục này quá dài cho nút bấm Telegram. Hãy mở AuditPro để xem mục đó.',
       keyboard: { inline_keyboard: [menuRow()] } };
@@ -888,6 +936,10 @@ async function handleTelegram(request, env) {
       return new Response('OK');
     }
     if (cmd === '/unlink') {
+      if (chatType !== 'private') {
+        await sendTelegramTo(env, chatId, '🔒 Chỉ hủy liên kết trong chat riêng với bot.');
+        return new Response('OK');
+      }
       const account = await getLinkedAccount(env, chatId);
       await env.DB.prepare('DELETE FROM telegram_links WHERE chat_id = ?').bind(chatId).run();
       if (account) await writeLog(env, account.id, 'telegram_unlink', `chat ${chatId}`);
@@ -946,6 +998,7 @@ async function handleTelegram(request, env) {
     else if (cmd === '/tim' || cmd === '/search') screen = await searchScreen(env, account, arg);
     else if (cmd === '/taophathien') screen = await createFindingScreen(env, account, arg, chatType);
     else if (cmd === '/ghichu') screen = await createNoteScreen(env, account, arg);
+    else if (cmd === '/ai' || cmd === '/hoiai') screen = await aiScreen(env, account, arg);
     else if (cmd) {
       screen = { text: 'Lệnh chưa hỗ trợ. Gõ /menu để thao tác bằng nút bấm.',
         keyboard: mainKeyboard(env, chatType, account) };
@@ -1111,7 +1164,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.2 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.3 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1233,7 +1286,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.2', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.3', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1613,7 +1666,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.2 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.3 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
@@ -1625,16 +1678,16 @@ export default {
       if (request.method === 'POST' && path === '/api/ai/chat') {
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
-        const userText = String((body && body.userText) || '').trim();
+        const userText = String((body && body.userText) || '').trim().slice(0, 80000);
         if (!userText) return jsonResp({ error: 'Thiếu nội dung câu hỏi (userText).' }, 400, request, env);
-        const system = String((body && body.system) || '').slice(0, 8000);
+        const system = String((body && body.system) || '').slice(0, 24000);
         const imagesBase64 = Array.isArray(body && body.imagesBase64) ? body.imagesBase64.slice(0, 4) : [];
         const rawMax = Number(body && body.maxTokens);
         const maxTokens = (Number.isFinite(rawMax) && rawMax >= 128) ? Math.min(8192, Math.floor(rawMax)) : 4096;
         const rawTemp = Number(body && body.temperature);
         const temperature = (Number.isFinite(rawTemp) && rawTemp >= 0 && rawTemp <= 1.2) ? rawTemp : 0.2;
         const reqProvider = String((body && body.provider) || '').trim().toLowerCase();
-        const reqModel = String((body && body.model) || '').trim();
+        /* Bo qua model tu may khach: dung model cau hinh bang Secret tren Cloudflare, tranh model sai/chi phi ngoai y muon */
 
         const available = getCloudAiProviders(env).filter((p) => p.configured);
         if (!available.length) {
@@ -1656,7 +1709,7 @@ export default {
         const ordered = [];
         if (reqProvider) {
           const hit = usable.find((p) => p.provider === reqProvider);
-          if (hit) ordered.push({ provider: hit.provider, model: reqModel || modelFor(hit) });
+          if (hit) ordered.push({ provider: hit.provider, model: modelFor(hit) });
         }
         usable.forEach((p) => {
           if (!ordered.some((x) => x.provider === p.provider)) {
@@ -1670,6 +1723,7 @@ export default {
             const text = await callCloudAiProvider(env, {
               provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
             });
+            if (!text || !String(text).trim()) throw new Error(`AI ${c.provider} trả về nội dung rỗng.`);
             await writeLog(env, account.id, 'ai_chat', `${c.provider}/${c.model} (${userText.length} ký tự, ${imagesBase64.length} ảnh)`);
             return jsonResp({ ok: true, provider: c.provider, model: c.model, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
           } catch (err) {
