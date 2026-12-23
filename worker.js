@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.6 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.7 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -204,30 +204,36 @@ async function writeLog(env, accountId, action, detail) {
 }
 const AI_RATE_LIMIT_PER_MIN = 15;
 const AI_RATE_LIMIT_PER_DAY = 120;
-async function checkAiRateLimit(env, accountId) {
+async function checkAiRateLimit(env, accountId, actionName) {
   try {
     const accId = String(accountId || '');
-    if (!accId) return { ok: true };
-    const now = Date.now();
-    const minSince = new Date(now - 60 * 1000).toISOString();
-    const daySince = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    if (!accId) return { ok: false, retryAfter: 60, msg: 'Thiếu định danh tài khoản để kiểm tra hạn mức AI.' };
+    const nowMs = Date.now();
+    const nowStr = new Date(nowMs).toISOString();
+    const minSince = new Date(nowMs - 60 * 1000).toISOString();
+    const daySince = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    // Atomic reserve-before-call: insert slot only if under BOTH per-minute and per-day limits.
+    const ins = await env.DB.prepare(
+      `INSERT INTO sync_log (account_id, action, detail, created_at)
+       SELECT ?, ?, 'reserved', ?
+       WHERE (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?
+         AND (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?`
+    ).bind(
+      accId, String(actionName || 'ai_chat'), nowStr,
+      accId, minSince, AI_RATE_LIMIT_PER_MIN,
+      accId, daySince, AI_RATE_LIMIT_PER_DAY
+    ).run();
+    const changed = Number((ins && ins.meta && ins.meta.changes) || 0);
+    if (changed > 0) return { ok: true };
     const rMin = await env.DB.prepare(
       "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
     ).bind(accId, minSince).first();
-    const cMin = Number((rMin && rMin.c) || 0);
-    if (cMin >= AI_RATE_LIMIT_PER_MIN) {
+    if (Number((rMin && rMin.c) || 0) >= AI_RATE_LIMIT_PER_MIN) {
       return { ok: false, retryAfter: 60, msg: `Bạn đã gọi AI quá ${AI_RATE_LIMIT_PER_MIN} lần/phút. Vui lòng chờ khoảng 1 phút rồi thử lại.` };
     }
-    const rDay = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
-    ).bind(accId, daySince).first();
-    const cDay = Number((rDay && rDay.c) || 0);
-    if (cDay >= AI_RATE_LIMIT_PER_DAY) {
-      return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
-    }
-    return { ok: true, usedMin: cMin, usedDay: cDay };
+    return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
   } catch (_) {
-    return { ok: true };
+    return { ok: false, retryAfter: 30, msg: 'Không kiểm tra được hạn mức AI lúc này. Vui lòng thử lại sau.' };
   }
 }
 async function createSession(env, accountId) {
@@ -774,9 +780,16 @@ async function loadAccountingSnapshot(env, account) {
     }
     if (!inPeriod(v.docDate)) return;
     if (v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
-    const vatAmt = Math.round((amt * r) / (100 + r));
+    const hasExVat = v.amountExVat !== undefined && v.amountExVat !== null && v.amountExVat !== '' && Number.isFinite(Number(v.amountExVat));
+    const vatAmt = hasExVat
+      ? Math.round((Number(v.amountExVat) * r) / 100)
+      : (v.vatIncluded === false || v.amountIncludesVat === false)
+        ? Math.round((amt * r) / 100)
+        : Math.round((amt * r) / (100 + r));
     const code = String(v.code || v.docNo || '').trim();
-    const invKey = code ? (v.type + '|' + String(v.party || v.partner || '').trim().toLowerCase() + '|' + code.toLowerCase()) : '';
+    const serial = String(v.series || v.docSerial || '').trim().toLowerCase();
+    const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const invKey = code ? (v.type + '|' + party + '|' + serial + '|' + code.toLowerCase() + '|' + String(v.docDate || '')) : '';
     if (invKey && seenInv.has(invKey)) {
       dupCount += 1;
       dupVat += vatAmt;
@@ -927,7 +940,7 @@ async function aiScreen(env, account, question) {
     return { text: '🤖 Gõ /ai kèm câu hỏi, ví dụ:\n<code>/ai Hóa đơn đầu vào 6 triệu trả tiền mặt có được khấu trừ GTGT không?</code>',
       keyboard: { inline_keyboard: [menuRow()] } };
   }
-  const rl = await checkAiRateLimit(env, account.id);
+  const rl = await checkAiRateLimit(env, account.id, 'telegram_ai');
   if (!rl.ok) {
     return { text: '⏳ ' + esc(rl.msg), keyboard: { inline_keyboard: [menuRow()] } };
   }
@@ -972,7 +985,7 @@ async function aiScreen(env, account, question) {
         imagesBase64: [], maxTokens: 1200, temperature: 0.2,
       });
       if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
-      await writeLog(env, account.id, 'telegram_ai', `${p.provider}/${p.default_model}: ${q.slice(0, 120)}`);
+      // Slot already reserved atomically in checkAiRateLimit
       return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,
         keyboard: { inline_keyboard: [[btn('🤖 Hỏi tiếp: gõ /ai ...', 'ai_help')], menuRow()] } };
     } catch (err) { lastErr = err; }
@@ -1022,7 +1035,7 @@ async function getLinkedAccount(env, chatId) {
     `SELECT a.*, l.telegram_user_id AS telegram_user_id, l.telegram_username AS telegram_username
      FROM telegram_links l JOIN accounts a ON a.id = l.account_id
      WHERE l.chat_id = ?`).bind(String(chatId)).first();
-  if (!row || row.disabled) return null;
+  if (!row || row.disabled || row.must_change_password) return null;
   return row;
 }
 async function routeTelegramCallback(env, account, data, chatType) {
@@ -1373,6 +1386,7 @@ async function handleAdminUsers(request, env, account, path) {
            must_change_password = 1, updated_at = ? WHERE id = ?`
       ).bind(pw.hash, pw.salt, pw.iterations, now, targetId),
       env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId),
+      env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(targetId),
     ]);
     await writeLog(env, account.id, 'admin_reset_password', target.username);
     return jsonResp({ ok: true, user: publicUser({ ...target, must_change_password: 1 }) }, 200, request, env);
@@ -1396,7 +1410,10 @@ async function handleAdminUsers(request, env, account, path) {
     const now = nowISO();
     const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, disabled = ?, updated_at = ? WHERE id = ?')
       .bind(displayName || target.username, disabled ? 1 : 0, now, targetId)];
-    if (disabled) stmts.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId));
+    if (disabled) {
+      stmts.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId));
+      stmts.push(env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(targetId));
+    }
     await env.DB.batch(stmts);
     await writeLog(env, account.id, disabled ? 'admin_disable_user' : 'admin_update_user', target.username);
     const updated = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(targetId).first();
@@ -1406,7 +1423,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.6 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.7 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1543,7 +1560,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.6', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.7', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1821,30 +1838,41 @@ export default {
           const rawBase = it.base_updated_at ? String(it.base_updated_at) : '';
           const parsedBase = rawBase ? Date.parse(rawBase) : NaN;
           const baseUpdatedAt = (rawBase && Number.isFinite(parsedBase) && parsedBase <= Date.now() + 5 * 60000) ? new Date(parsedBase).toISOString() : '';
-          const cur = await env.DB.prepare(
-            'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
-          ).bind(account.id, it.store, String(it.id)).first();
-          if (cur && !it.force) {
-            if (!baseUpdatedAt) {
-              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at, reason: 'missing_base_updated_at' });
-              continue;
-            }
-            if (String(cur.updated_at) > baseUpdatedAt) {
-              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at, reason: 'stale_base_updated_at' });
-              continue;
-            }
-          }
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
-          stmts.push(env.DB.prepare(
-            `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, store, id) DO UPDATE SET
-               audit_id = excluded.audit_id, data = excluded.data,
-               updated_at = excluded.updated_at, deleted = excluded.deleted`
-          ).bind(account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted));
+          const upRes = await env.DB.prepare(
+            it.force
+              ? `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, store, id) DO UPDATE SET
+                   audit_id = excluded.audit_id, data = excluded.data,
+                   updated_at = excluded.updated_at, deleted = excluded.deleted`
+              : `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, store, id) DO UPDATE SET
+                   audit_id = excluded.audit_id, data = excluded.data,
+                   updated_at = excluded.updated_at, deleted = excluded.deleted
+                 WHERE ? <> '' AND records.updated_at <= ?`
+          ).bind(
+            ...(it.force
+              ? [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted]
+              : [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt])
+          ).run();
+          const changed = Number((upRes && upRes.meta && upRes.meta.changes) || 0);
+          if (changed > 0) {
+            stmts.push(1);
+          } else {
+            const cur = await env.DB.prepare(
+              'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
+            ).bind(account.id, it.store, String(it.id)).first();
+            conflicts.push({
+              store: it.store,
+              id: String(it.id),
+              server_updated_at: cur ? cur.updated_at : '',
+              reason: baseUpdatedAt ? 'stale_base_updated_at' : 'missing_base_updated_at'
+            });
+          }
         }
-        if (stmts.length) await env.DB.batch(stmts);
         await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi${conflicts.length ? `, ${conflicts.length} xung đột` : ''}`);
         return jsonResp({ ok: true, upserted: stmts.length, conflicts, server_time: now }, 200, request, env);
       }
@@ -1927,7 +1955,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.6 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.7 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
@@ -1937,7 +1965,7 @@ export default {
         }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/ai/chat') {
-        const rl = await checkAiRateLimit(env, account.id);
+        const rl = await checkAiRateLimit(env, account.id, 'telegram_ai');
         if (!rl.ok) {
           return new Response(JSON.stringify({ error: rl.msg, code: 'RATE_LIMITED', retry_after: rl.retryAfter }), {
             status: 429,
@@ -1996,7 +2024,7 @@ export default {
               provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
             });
             if (!text || !String(text).trim()) throw new Error(`AI ${c.provider} trả về nội dung rỗng.`);
-            await writeLog(env, account.id, 'ai_chat', `${c.provider}/${c.model} (${userText.length} ký tự, ${imagesBase64.length} ảnh)`);
+            // Slot already reserved atomically in checkAiRateLimit
             return jsonResp({ ok: true, provider: c.provider, model: c.model, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
           } catch (err) {
             lastErr = err;
