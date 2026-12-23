@@ -34,7 +34,7 @@ function corsHeaders(request, env) {
 function jsonResp(data, status, request, env) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(request, env) },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', ...corsHeaders(request, env) },
   });
 }
 function timingSafeEqualStr(a, b) {
