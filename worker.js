@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.3 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.4 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -202,6 +202,34 @@ async function writeLog(env, accountId, action, detail) {
       .bind(String(accountId || 'legacy'), String(action), String(detail || '').slice(0, 500), nowISO()).run();
   } catch (_) {}
 }
+const AI_RATE_LIMIT_PER_MIN = 15;
+const AI_RATE_LIMIT_PER_DAY = 120;
+async function checkAiRateLimit(env, accountId) {
+  try {
+    const accId = String(accountId || '');
+    if (!accId) return { ok: true };
+    const now = Date.now();
+    const minSince = new Date(now - 60 * 1000).toISOString();
+    const daySince = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    const rMin = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
+    ).bind(accId, minSince).first();
+    const cMin = Number((rMin && rMin.c) || 0);
+    if (cMin >= AI_RATE_LIMIT_PER_MIN) {
+      return { ok: false, retryAfter: 60, msg: `Bạn đã gọi AI quá ${AI_RATE_LIMIT_PER_MIN} lần/phút. Vui lòng chờ khoảng 1 phút rồi thử lại.` };
+    }
+    const rDay = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
+    ).bind(accId, daySince).first();
+    const cDay = Number((rDay && rDay.c) || 0);
+    if (cDay >= AI_RATE_LIMIT_PER_DAY) {
+      return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
+    }
+    return { ok: true, usedMin: cMin, usedDay: cDay };
+  } catch (_) {
+    return { ok: true };
+  }
+}
 async function createSession(env, accountId) {
   const token = randomToken(32);
   const tokenHash = await sha256Hex(token);
@@ -383,11 +411,11 @@ function mainKeyboard(env, chatType, account) {
     rows.push([btn('🔗 Cách liên kết tài khoản', 'link_help'), btn('❓ Hướng dẫn', 'help')]);
     return { inline_keyboard: rows };
   }
-  rows.push([btn('📊 Tổng quan', 'overview'), btn('🗂 Cuộc kiểm toán', 'audits')]);
-  rows.push([btn('⚠️ Phát hiện', 'findings'), btn('📁 Tài liệu', 'documents')]);
-  rows.push([btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký đồng bộ', 'logs')]);
-  rows.push([btn('🤖 Hỏi AI', 'ai_help'), btn('🔎 Tìm kiếm', 'search_help')]);
-  rows.push([btn('❓ Hướng dẫn', 'help')]);
+  rows.push([btn('📊 Tổng quan', 'overview'), btn('📒 Kế toán', 'accounting')]);
+  rows.push([btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')]);
+  rows.push([btn('📁 Tài liệu', 'documents'), btn('💾 Sao lưu', 'backups')]);
+  rows.push([btn('🔄 Nhật ký đồng bộ', 'logs'), btn('🔎 Tìm kiếm', 'search_help')]);
+  rows.push([btn('🤖 Hỏi AI', 'ai_help'), btn('❓ Hướng dẫn', 'help')]);
   return { inline_keyboard: rows };
 }
 function menuScreen(env, chatType, account) {
@@ -406,7 +434,11 @@ function helpScreen(env, chatType, account) {
   const lines = ['❓ <b>Cách thao tác</b>', '/menu — menu nút bấm', '/app — mở AuditPro trong Telegram',
     '/whoami — tài khoản đang liên kết', '/link <b>mã 6 số</b> — liên kết tài khoản', '/unlink — hủy liên kết chat này'];
   if (account) {
-    lines.push('/tongquan — số liệu tổng quan', '/kiemtoan — danh sách cuộc kiểm toán',
+    lines.push('/tongquan — số liệu tổng quan',
+      '/ketoan — tóm tắt sổ sách kế toán kỳ hiện tại',
+      '/thue — thuế GTGT, HĐ nghi trùng & cảnh báo NĐ 181/2025',
+      '/soatloi — soát lỗi nhanh chứng từ & bút toán kế toán',
+      '/kiemtoan — danh sách cuộc kiểm toán',
       '/phathien — danh sách phát hiện', '/tailieu — tài liệu, bằng chứng',
       '/tim <b>từ khóa</b> — tìm dữ liệu của tài khoản, hoặc nhắn thẳng từ khóa',
       '/taophathien <b>nội dung</b> — tạo phát hiện nhanh', '/ghichu <b>nội dung</b> — lưu ghi chú nhanh',
@@ -701,11 +733,203 @@ async function handleTelegramFile(env, account, msg, chatId) {
     { inline_keyboard: [[btn('📁 Tài liệu', 'documents')], menuRow()] });
   return true;
 }
+function fmtVndTg(n) {
+  const v = Math.round(Number(n) || 0);
+  return v.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.') + 'đ';
+}
+function isIsoDateTg(s) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+}
+async function loadAccountingSnapshot(env, account) {
+  const row = await env.DB.prepare(
+    "SELECT data, updated_at FROM records WHERE account_id = ? AND store = 'app_state' AND id = 'accounting_state_v1' AND deleted = 0 LIMIT 1"
+  ).bind(account.id).first();
+  if (!row || !row.data) return null;
+  let parsed = null;
+  try { parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data; } catch (_) { return null; }
+  if (!parsed || typeof parsed !== 'object' || !parsed.states || typeof parsed.states !== 'object') return null;
+  const activeWsId = String(parsed.activeWorkspaceId || 'default');
+  const st = parsed.states[activeWsId] || parsed.states.default || Object.values(parsed.states)[0];
+  if (!st || typeof st !== 'object') return null;
+  const wsMeta = Array.isArray(parsed.workspaces) ? parsed.workspaces.find((w) => w && w.id === activeWsId) : null;
+  const wsName = (wsMeta && wsMeta.name) ? String(wsMeta.name) : (activeWsId === 'default' ? 'Hồ sơ mặc định' : activeWsId);
+  const pStart = isIsoDateTg(st.periodStart) ? st.periodStart : '';
+  const pEnd = isIsoDateTg(st.periodEnd) ? st.periodEnd : '';
+  const periodLabel = String(st.periodLabel || (pStart ? pStart.slice(0, 7) : 'Hiện tại'));
+  const regime = String(st.regime || 'TT99_2025');
+  const vouchers = Array.isArray(st.vouchers) ? st.vouchers.filter((v) => v && !v.voided) : [];
+  const entries = Array.isArray(st.journalEntries) ? st.journalEntries.filter((e) => e && !e.voided && e.status !== 'void' && e.status !== 'draft') : [];
+
+  const inPeriod = (d) => (!pStart || !pEnd || !isIsoDateTg(d) || (d >= pStart && d <= pEnd));
+  const seenInv = new Set();
+  let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0;
+  const cashRiskItems = [];
+  const dupItems = [];
+  vouchers.forEach((v) => {
+    const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
+    const amt = Number(v.amount);
+    if (!Number.isFinite(r) || r < 0 || r > 100 || !Number.isFinite(amt) || amt <= 0 || !isIsoDateTg(v.docDate)) {
+      invalidVoucherCount += 1;
+      return;
+    }
+    if (!inPeriod(v.docDate)) return;
+    if (v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
+    const vatAmt = Math.round((amt * r) / (100 + r));
+    const code = String(v.code || v.docNo || '').trim();
+    const invKey = code ? (v.type + '|' + String(v.party || v.partner || '').trim().toLowerCase() + '|' + code.toLowerCase()) : '';
+    if (invKey && seenInv.has(invKey)) {
+      dupCount += 1;
+      dupVat += vatAmt;
+      if (dupItems.length < 5) dupItems.push(`${code || v.id} (${fmtVndTg(amt)})`);
+      return;
+    }
+    if (invKey) seenInv.add(invKey);
+    if (v.type === 'Hóa đơn đầu vào') {
+      vatIn += vatAmt;
+      if (amt >= 5000000 && r > 0) {
+        const pay = String(v.paymentMethod || v.payMethod || v.paymentType || '').trim().toLowerCase();
+        const isBank = pay === '112' || pay.includes('chuyển khoản') || pay.includes('chuyen khoan') || pay.includes('ngân hàng') || pay.includes('bank') || pay.includes('ck');
+        const isCash = !pay || pay === '111' || pay.includes('tiền mặt') || pay.includes('tien mat') || pay === 'cash';
+        if (!isBank && isCash) {
+          cashRiskCount += 1;
+          vatAtRisk += vatAmt;
+          if (cashRiskItems.length < 5) cashRiskItems.push(`${code || v.id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)})`);
+        }
+      }
+    } else {
+      vatOut += vatAmt;
+    }
+  });
+
+  let revenue = 0, expenses = 0, unbalancedCount = 0;
+  let totalDebit = 0, totalCredit = 0;
+  entries.forEach((e) => {
+    if (!inPeriod(e.date)) return;
+    const lines = Array.isArray(e.lines) ? e.lines : [];
+    let dSum = 0, cSum = 0;
+    lines.forEach((ln) => {
+      const acc = String((ln && ln.account) || '').trim();
+      const d = Number((ln && ln.debit) || 0) || 0;
+      const c = Number((ln && ln.credit) || 0) || 0;
+      dSum += d; cSum += c;
+      if (!e.isClosing) {
+        if (acc.startsWith('511') || acc.startsWith('515') || acc.startsWith('711')) revenue += (c - d);
+        if (acc.startsWith('521')) revenue -= (d - c);
+        if (acc.startsWith('6') || acc.startsWith('8')) expenses += (d - c);
+      }
+    });
+    totalDebit += dSum; totalCredit += cSum;
+    if (Math.abs(dSum - cSum) > 1) unbalancedCount += 1;
+  });
+
+  const vatBalance = vatOut - vatIn;
+  return {
+    wsName, regime, periodLabel,
+    updatedAt: String(row.updated_at || parsed.updated_at || ''),
+    voucherCount: vouchers.length,
+    entryCount: entries.length,
+    revenue: Math.round(revenue),
+    expenses: Math.round(expenses),
+    profit: Math.round(revenue - expenses),
+    totalDebit: Math.round(totalDebit),
+    totalCredit: Math.round(totalCredit),
+    unbalancedCount,
+    invalidVoucherCount,
+    vatIn, vatOut,
+    vatPayable: vatBalance > 0 ? vatBalance : 0,
+    vatCredit: vatBalance < 0 ? -vatBalance : 0,
+    dupCount, dupVat, dupItems,
+    cashRiskCount, vatAtRisk, cashRiskItems,
+  };
+}
+function accKeyboard() {
+  return { inline_keyboard: [
+    [btn('🧾 Thuế & NĐ 181', 'acc_tax'), btn('🔎 Soát lỗi KT', 'acc_check')],
+    [btn('📒 Tổng quan KT', 'accounting'), btn('🤖 Hỏi AI', 'ai_help')],
+    menuRow(),
+  ]};
+}
+async function accountingSummaryScreen(env, account) {
+  const s = await loadAccountingSnapshot(env, account);
+  if (!s) {
+    return {
+      text: '📒 <b>Kế toán — Chưa có dữ liệu đồng bộ</b>\n\nTrên web AuditPro, mở tab <b>Kế Toán</b> rồi bấm <b>Admin ▾ → Lưu Cloud</b> để đồng bộ sổ sách lên Cloudflare. Sau đó bấm lại nút này hoặc gõ <code>/ketoan</code>.',
+      keyboard: { inline_keyboard: [menuRow()] },
+    };
+  }
+  const lines = [
+    `📒 <b>Kế toán — ${esc(s.wsName)}</b>`,
+    `Chế độ: <b>${esc(s.regime)}</b> • Kỳ: <b>${esc(s.periodLabel)}</b>`,
+    `Chứng từ: <b>${s.voucherCount}</b> • Bút toán đã ghi: <b>${s.entryCount}</b>`,
+    '',
+    `💰 Doanh thu tạm tính: <b>${fmtVndTg(s.revenue)}</b>`,
+    `💸 Chi phí tạm tính: <b>${fmtVndTg(s.expenses)}</b>`,
+    `📈 Lợi nhuận tạm tính: <b>${fmtVndTg(s.profit)}</b>`,
+    '',
+    `🧾 VAT đầu ra: <b>${fmtVndTg(s.vatOut)}</b> | VAT đầu vào: <b>${fmtVndTg(s.vatIn)}</b>`,
+    s.vatPayable > 0
+      ? `→ Phải nộp GTGT: <b>${fmtVndTg(s.vatPayable)}</b>`
+      : `→ Còn được khấu trừ GTGT: <b>${fmtVndTg(s.vatCredit)}</b>`,
+  ];
+  if (s.cashRiskCount || s.dupCount || s.unbalancedCount) {
+    lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ ≥5tr TM • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
+  } else {
+    lines.push('', '✅ Chưa phát hiện cờ cảnh báo lớn trong kỳ.');
+  }
+  if (s.updatedAt) lines.push(`<i>Đồng bộ gần nhất: ${esc(s.updatedAt.slice(0, 16).replace('T', ' '))} UTC</i>`);
+  return { text: lines.join('\n'), keyboard: accKeyboard() };
+}
+async function accountingTaxScreen(env, account) {
+  const s = await loadAccountingSnapshot(env, account);
+  if (!s) return accountingSummaryScreen(env, account);
+  const lines = [
+    `🧾 <b>Thuế GTGT & NĐ 181/2025 — ${esc(s.wsName)}</b>`,
+    `Kỳ: <b>${esc(s.periodLabel)}</b>`,
+    `• VAT đầu vào (đã khử trùng): <b>${fmtVndTg(s.vatIn)}</b>`,
+    `• VAT đầu ra (đã khử trùng): <b>${fmtVndTg(s.vatOut)}</b>`,
+    s.vatPayable > 0
+      ? `• VAT phải nộp tạm tính: <b>${fmtVndTg(s.vatPayable)}</b>`
+      : `• VAT còn khấu trừ tạm tính: <b>${fmtVndTg(s.vatCredit)}</b>`,
+    `• HĐ nghi trùng đã tạm loại: <b>${s.dupCount}</b> (VAT loại trừ: <b>${fmtVndTg(s.dupVat)}</b>)`,
+    `• HĐ mua ≥5tr trả TM / chưa rõ CK: <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
+  ];
+  if (s.cashRiskItems.length) {
+    lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
+    s.cashRiskItems.forEach((x) => lines.push('– ' + esc(x)));
+  }
+  if (s.dupItems.length) {
+    lines.push('', '<b>HĐ nghi trùng:</b>');
+    s.dupItems.forEach((x) => lines.push('– ' + esc(x)));
+  }
+  return { text: lines.join('\n'), keyboard: accKeyboard() };
+}
+async function accountingCheckScreen(env, account) {
+  const s = await loadAccountingSnapshot(env, account);
+  if (!s) return accountingSummaryScreen(env, account);
+  const balOk = Math.abs(s.totalDebit - s.totalCredit) <= 1;
+  const lines = [
+    `🔎 <b>Soát lỗi kế toán nhanh — ${esc(s.wsName)}</b>`,
+    `Kỳ: <b>${esc(s.periodLabel)}</b>`,
+    `• Cân đối Nợ/Có kỳ: ${balOk ? '✅ Cân' : '❌ Lệch'} (Nợ ${fmtVndTg(s.totalDebit)} / Có ${fmtVndTg(s.totalCredit)})`,
+    `• Bút toán lệch Nợ/Có: <b>${s.unbalancedCount}</b>`,
+    `• Chứng từ sai số tiền/ngày/thuế suất: <b>${s.invalidVoucherCount}</b>`,
+    `• Hóa đơn nghi trùng: <b>${s.dupCount}</b> (VAT tạm loại ${fmtVndTg(s.dupVat)})`,
+    `• HĐ đầu vào ≥5tr tiền mặt / thiếu CK: <b>${s.cashRiskCount}</b> (VAT rủi ro ${fmtVndTg(s.vatAtRisk)})`,
+    '',
+    'Gõ <code>/ai ...</code> để hỏi sâu hơn về cách xử lý các sai lệch trên.',
+  ];
+  return { text: lines.join('\n'), keyboard: accKeyboard() };
+}
+
 async function aiScreen(env, account, question) {
   const q = String(question || '').trim().slice(0, 2000);
   if (!q) {
     return { text: '🤖 Gõ /ai kèm câu hỏi, ví dụ:\n<code>/ai Hóa đơn đầu vào 6 triệu trả tiền mặt có được khấu trừ GTGT không?</code>',
       keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const rl = await checkAiRateLimit(env, account.id);
+  if (!rl.ok) {
+    return { text: '⏳ ' + esc(rl.msg), keyboard: { inline_keyboard: [menuRow()] } };
   }
   const providers = getCloudAiProviders(env).filter((p) => p.configured);
   if (!providers.length) {
@@ -724,6 +948,18 @@ async function aiScreen(env, account, question) {
       ).bind(account.id, store).all();
       const titles = (rows.results || []).map((r) => shortText(recordTitle(r, parseRecordData(r)), 100));
       if (titles.length) ctxLines.push(`${store} gần nhất: ` + titles.join(' | '));
+    }
+    const accSnap = await loadAccountingSnapshot(env, account);
+    if (accSnap) {
+      ctxLines.push(
+        `Kế toán (${accSnap.wsName}, ${accSnap.regime}, kỳ ${accSnap.periodLabel}): ` +
+        `${accSnap.voucherCount} CT, ${accSnap.entryCount} BT, ` +
+        `DT=${fmtVndTg(accSnap.revenue)}, CP=${fmtVndTg(accSnap.expenses)}, LN=${fmtVndTg(accSnap.profit)}, ` +
+        `VAT vào=${fmtVndTg(accSnap.vatIn)}, VAT ra=${fmtVndTg(accSnap.vatOut)}, ` +
+        `nghi trùng=${accSnap.dupCount} (VAT loại trừ=${fmtVndTg(accSnap.dupVat)}), ` +
+        `HĐ>=5tr TM=${accSnap.cashRiskCount} (VAT rủi ro=${fmtVndTg(accSnap.vatAtRisk)}), ` +
+        `BT lệch=${accSnap.unbalancedCount}.`
+      );
     }
   } catch (_) {}
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. Không bịa điều khoản/thông tư; nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
@@ -795,6 +1031,9 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data === 'link_help') return menuScreen(env, chatType, null);
   if (!account) return menuScreen(env, chatType, null);
   if (data === 'overview') return overviewScreen(env, account);
+  if (data === 'accounting') return accountingSummaryScreen(env, account);
+  if (data === 'acc_tax') return accountingTaxScreen(env, account);
+  if (data === 'acc_check') return accountingCheckScreen(env, account);
   if (data === 'audits') return listScreen(env, account, 'audits');
   if (data === 'findings') return listScreen(env, account, 'findings');
   if (data === 'documents') return listScreen(env, account, 'documents');
@@ -985,6 +1224,9 @@ async function handleTelegram(request, env) {
     }
     else if (cmd === '/help') screen = helpScreen(env, chatType, account);
     else if (cmd === '/tongquan' || cmd === '/health') screen = await overviewScreen(env, account);
+    else if (cmd === '/ketoan' || cmd === '/accounting') screen = await accountingSummaryScreen(env, account);
+    else if (cmd === '/thue' || cmd === '/vat') screen = await accountingTaxScreen(env, account);
+    else if (cmd === '/soatloi' || cmd === '/soat') screen = await accountingCheckScreen(env, account);
     else if (cmd === '/stats') screen = await statsScreen(env, account);
     else if (cmd === '/kiemtoan' || cmd === '/audits') screen = await listScreen(env, account, 'audits');
     else if (cmd === '/phathien' || cmd === '/findings') screen = await listScreen(env, account, 'findings');
@@ -1164,7 +1406,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.3 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.4 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1286,7 +1528,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.3', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.4', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1666,7 +1908,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.3 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.4 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
@@ -1676,6 +1918,17 @@ export default {
         }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/ai/chat') {
+        const rl = await checkAiRateLimit(env, account.id);
+        if (!rl.ok) {
+          return new Response(JSON.stringify({ error: rl.msg, code: 'RATE_LIMITED', retry_after: rl.retryAfter }), {
+            status: 429,
+            headers: {
+              ...corsHeaders(request, env),
+              'Content-Type': 'application/json; charset=utf-8',
+              'Retry-After': String(rl.retryAfter || 60),
+            },
+          });
+        }
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
         const userText = String((body && body.userText) || '').trim().slice(0, 80000);
