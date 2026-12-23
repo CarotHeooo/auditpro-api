@@ -21,7 +21,7 @@ let schemaReady = false;
 function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
   const allowed = (env.ALLOWED_ORIGIN || 'https://carotheooo.github.io').trim().replace(/\/+$/, '');
-  const isLocal = /localhost|127\.0\.0\.1/.test(allowed) && (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:'));
+  const isLocal = origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:');
   const allowOrigin = (origin === allowed || isLocal) ? origin : allowed;
   return {
     'Access-Control-Allow-Origin': allowOrigin,
@@ -726,7 +726,7 @@ async function handleTelegramFile(env, account, msg, chatId) {
     await sendTelegramTo(env, chatId, '❌ File bị từ chối: ' + esc(tgCheck.error));
     return true;
   }
-  const key = `evidence/${account.id}/telegram/${Date.now()}_${crypto.randomUUID()}_${safeName}`;
+  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
   await env.FILES.put(key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
   const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
   await createRecord(env, account, 'documents', {
@@ -1840,28 +1840,41 @@ export default {
           const baseUpdatedAt = (rawBase && Number.isFinite(parsedBase) && parsedBase <= Date.now() + 5 * 60000) ? new Date(parsedBase).toISOString() : '';
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
-          stmts.push({ stmt: env.DB.prepare(
-            `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, store, id) DO UPDATE SET
-               audit_id = excluded.audit_id, data = excluded.data,
-               updated_at = excluded.updated_at, deleted = excluded.deleted
-             WHERE ? <> '' AND records.updated_at <= ?`
-          ).bind(account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt),
-          store: it.store, id: String(it.id), baseUpdatedAt });
-        }
-        const _batchRes = stmts.length ? await env.DB.batch(stmts.map((x)=>x.stmt)) : [];
-        let _upserted = 0;
-        for (let _i=0; _i<stmts.length; _i++) {
-          const changed = Number((_batchRes[_i] && _batchRes[_i].meta && _batchRes[_i].meta.changes) || 0);
-          if (changed > 0) _upserted++;
-          else {
-            const cur = await env.DB.prepare('SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?').bind(account.id, stmts[_i].store, stmts[_i].id).first();
-            conflicts.push({ store: stmts[_i].store, id: stmts[_i].id, server_updated_at: cur ? cur.updated_at : '', reason: stmts[_i].baseUpdatedAt ? 'stale_base_updated_at' : 'missing_base_updated_at' });
+          const upRes = await env.DB.prepare(
+            it.force
+              ? `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, store, id) DO UPDATE SET
+                   audit_id = excluded.audit_id, data = excluded.data,
+                   updated_at = excluded.updated_at, deleted = excluded.deleted`
+              : `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, store, id) DO UPDATE SET
+                   audit_id = excluded.audit_id, data = excluded.data,
+                   updated_at = excluded.updated_at, deleted = excluded.deleted
+                 WHERE ? <> '' AND records.updated_at <= ?`
+          ).bind(
+            ...(it.force
+              ? [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted]
+              : [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt])
+          ).run();
+          const changed = Number((upRes && upRes.meta && upRes.meta.changes) || 0);
+          if (changed > 0) {
+            stmts.push(1);
+          } else {
+            const cur = await env.DB.prepare(
+              'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
+            ).bind(account.id, it.store, String(it.id)).first();
+            conflicts.push({
+              store: it.store,
+              id: String(it.id),
+              server_updated_at: cur ? cur.updated_at : '',
+              reason: baseUpdatedAt ? 'stale_base_updated_at' : 'missing_base_updated_at'
+            });
           }
         }
-        await writeLog(env, account.id, 'sync_push', `${_upserted} bản ghi${conflicts.length ? `, ${conflicts.length} xung đột` : ''}`);
-        return jsonResp({ ok: true, upserted: _upserted, conflicts, server_time: now }, 200, request, env);
+        await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi${conflicts.length ? `, ${conflicts.length} xung đột` : ''}`);
+        return jsonResp({ ok: true, upserted: stmts.length, conflicts, server_time: now }, 200, request, env);
       }
       if (request.method === 'GET' && path === '/api/sync/pull') {
         const serverTime = nowISO();
@@ -1896,7 +1909,7 @@ export default {
           updated_at: r.updated_at, deleted: Boolean(r.deleted),
         }));
         const lastIt = items.length ? items[items.length - 1] : null;
-        const nextSince = lastIt ? `${lastIt.updated_at}|${lastIt.store}|${lastIt.id}` : since;
+        const nextSince = lastIt ? (hasMore ? `${lastIt.updated_at}|${lastIt.store}|${lastIt.id}` : lastIt.updated_at) : since;
         return jsonResp({ ok: true, count: items.length, has_more: hasMore, next_since: nextSince, server_time: serverTime, items }, 200, request, env);
       }
 
@@ -1914,7 +1927,7 @@ export default {
         catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
         const check = verifyUploadBytes(name, contentType, bin);
         if (!check.ok) return jsonResp({ error: check.error }, 400, request, env);
-        const key = `evidence/${account.id}/${Date.now()}_${crypto.randomUUID()}_${name}`;
+        const key = `evidence/${account.id}/${Date.now()}_${name}`;
         await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
         await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
         await notifyAccount(ctx, env, account.id,
@@ -1967,10 +1980,11 @@ export default {
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
         const userText = String((body && body.userText) || '').trim().slice(0, 80000);
         if (!userText) return jsonResp({ error: 'Thiếu nội dung câu hỏi (userText).' }, 400, request, env);
-        const system = String((body && body.system) || '').slice(0, 24000);
+        const clientSystem = String((body && body.system) || '').slice(0, 8000);
+        const system = 'Bạn là AI kế toán/kiểm toán của AuditPro. Trả lời tiếng Việt, không bịa số liệu, căn cứ pháp lý hoặc chứng từ không có trong dữ liệu được cung cấp. Chỉ dùng mô tả vai trò sau trong phạm vi kế toán/kiểm toán:\n' + clientSystem;
         const imagesBase64 = Array.isArray(body && body.imagesBase64) ? body.imagesBase64.slice(0, 4) : [];
         const rawMax = Number(body && body.maxTokens);
-        const maxTokens = (Number.isFinite(rawMax) && rawMax >= 128) ? Math.min(8192, Math.floor(rawMax)) : 4096;
+        const maxTokens = (Number.isFinite(rawMax) && rawMax >= 128) ? Math.min(4096, Math.floor(rawMax)) : 2048;
         const rawTemp = Number(body && body.temperature);
         const temperature = (Number.isFinite(rawTemp) && rawTemp >= 0 && rawTemp <= 1.2) ? rawTemp : 0.2;
         const reqProvider = String((body && body.provider) || '').trim().toLowerCase();
