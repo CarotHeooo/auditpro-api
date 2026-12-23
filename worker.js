@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.7 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.8 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -780,16 +780,19 @@ async function loadAccountingSnapshot(env, account) {
     }
     if (!inPeriod(v.docDate)) return;
     if (v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
-    const hasExVat = v.amountExVat !== undefined && v.amountExVat !== null && v.amountExVat !== '' && Number.isFinite(Number(v.amountExVat));
-    const vatAmt = hasExVat
-      ? Math.round((Number(v.amountExVat) * r) / 100)
-      : (v.vatIncluded === false || v.amountIncludesVat === false)
-        ? Math.round((amt * r) / 100)
-        : Math.round((amt * r) / (100 + r));
+    const hasExVat = v.amountExVat !== undefined && v.amountExVat !== null && v.amountExVat !== '' && Number.isFinite(Number(v.amountExVat)) && Number(v.amountExVat) >= 0;
+    const hasVatAmt = v.vatAmount !== undefined && v.vatAmount !== null && v.vatAmount !== '' && Number.isFinite(Number(v.vatAmount)) && Number(v.vatAmount) >= 0;
+    const vatAmt = hasVatAmt
+      ? Math.round(Number(v.vatAmount))
+      : hasExVat
+        ? Math.round((Number(v.amountExVat) * r) / 100)
+        : (v.vatIncluded === false || v.amountIncludesVat === false)
+          ? Math.round((amt * r) / 100)
+          : Math.round((amt * r) / (100 + r));
     const code = String(v.code || v.docNo || '').trim();
     const serial = String(v.series || v.docSerial || '').trim().toLowerCase();
     const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const invKey = code ? (v.type + '|' + party + '|' + serial + '|' + code.toLowerCase() + '|' + String(v.docDate || '')) : '';
+    const invKey = code ? (v.type + '|' + party.replace(/[\s.]/g, '') + '|' + serial + '|' + code.toLowerCase() + '|' + String(v.docDate || '').slice(0, 4)) : '';
     if (invKey && seenInv.has(invKey)) {
       dupCount += 1;
       dupVat += vatAmt;
@@ -828,7 +831,7 @@ async function loadAccountingSnapshot(env, account) {
       if (!e.isClosing) {
         if (acc.startsWith('511') || acc.startsWith('515') || acc.startsWith('711')) revenue += (c - d);
         if (acc.startsWith('521')) revenue -= (d - c);
-        if (acc.startsWith('6') || acc.startsWith('8')) expenses += (d - c);
+        if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
       }
     });
     totalDebit += dSum; totalCredit += cSum;
@@ -1423,7 +1426,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.7 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.8 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1483,9 +1486,11 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       const gemModels = Array.from(new Set([model, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'].filter(Boolean)));
       let gemErr = null;
       for (const gm of gemModels) {
+        const gmCtrl = new AbortController();
+        const gmTid = setTimeout(() => gmCtrl.abort(), 15000);
         try {
           const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm)}:generateContent`, {
-            method: 'POST', signal: ctrl.signal,
+            method: 'POST', signal: gmCtrl.signal,
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
             body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
           });
@@ -1500,6 +1505,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
           gemErr = err;
+        } finally {
+          clearTimeout(gmTid);
         }
       }
       throw gemErr || new Error('Gemini không phản hồi');
@@ -1560,7 +1567,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.7', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.8', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1955,7 +1962,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.7 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.8 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
