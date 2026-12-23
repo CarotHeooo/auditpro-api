@@ -1111,7 +1111,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.1 — Secrets stay on Cloudflare) ----------
+// ---------- Cloud AI Proxy (v2.4.2 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1124,19 +1124,22 @@ function getCloudAiProviders(env) {
       provider: 'groq',
       configured: Boolean(env.GROQ_API_KEY && String(env.GROQ_API_KEY).trim()),
       default_model: String(env.GROQ_MODEL || 'openai/gpt-oss-120b').trim(),
-      supports_images: false
+      vision_model: String(env.GROQ_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.GROQ_VISION_MODEL || '').trim())
     },
     {
       provider: 'kilo',
       configured: Boolean(env.KILO_API_KEY && String(env.KILO_API_KEY).trim()),
       default_model: String(env.KILO_MODEL || 'anthropic/claude-sonnet-4.5').trim(),
-      supports_images: false
+      vision_model: String(env.KILO_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.KILO_VISION_MODEL || '').trim())
     },
     {
       provider: 'openrouter',
       configured: Boolean(env.OPENROUTER_API_KEY && String(env.OPENROUTER_API_KEY).trim()),
       default_model: String(env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
-      supports_images: false
+      vision_model: String(env.OPENROUTER_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.OPENROUTER_VISION_MODEL || '').trim())
     },
     {
       provider: 'openai',
@@ -1199,7 +1202,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     };
     const cfg = map[provider];
     if (!cfg || !cfg.key) throw new Error(`Provider "${provider}" chưa được cấu hình secret trên Cloudflare.`);
-    const userContent = (imgs.length && provider === 'openai')
+    const userContent = imgs.length
       ? [{ type: 'text', text: userText }, ...imgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
       : userText;
     const messages = system
@@ -1230,7 +1233,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.1', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.2', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1610,7 +1613,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.1 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.2 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
@@ -1640,14 +1643,24 @@ export default {
             code: 'NO_AI_SECRETS'
           }, 503, request, env);
         }
+        const hasImages = imagesBase64.length > 0;
+        const usable = hasImages ? available.filter((p) => p.supports_images) : available;
+        if (hasImages && !usable.length) {
+          return jsonResp({
+            error: 'OCR chưa có nhà cung cấp AI đọc ảnh (vision) khả dụng trên Cloudflare. Hãy gắn GEMINI_API_KEY/OPENAI_API_KEY/ANTHROPIC_API_KEY hoặc cấu hình GROQ_VISION_MODEL/KILO_VISION_MODEL/OPENROUTER_VISION_MODEL kèm secret tương ứng.',
+            code: 'OCR_NO_VISION_PROVIDER',
+            tried: []
+          }, 503, request, env);
+        }
+        const modelFor = (p) => (hasImages && p.vision_model) ? p.vision_model : p.default_model;
         const ordered = [];
         if (reqProvider) {
-          const hit = available.find((p) => p.provider === reqProvider);
-          if (hit) ordered.push({ provider: hit.provider, model: reqModel || hit.default_model });
+          const hit = usable.find((p) => p.provider === reqProvider);
+          if (hit) ordered.push({ provider: hit.provider, model: reqModel || modelFor(hit) });
         }
-        available.forEach((p) => {
+        usable.forEach((p) => {
           if (!ordered.some((x) => x.provider === p.provider)) {
-            ordered.push({ provider: p.provider, model: p.default_model });
+            ordered.push({ provider: p.provider, model: modelFor(p) });
           }
         });
         const tried = [];
@@ -1665,7 +1678,10 @@ export default {
           }
         }
         return jsonResp({
-          error: (lastErr && lastErr.message) || 'Tất cả nhà cung cấp AI trên Cloudflare đều không phản hồi.',
+          error: hasImages
+            ? ('OCR quá tải/không đọc được ảnh lúc này: ' + ((lastErr && lastErr.message) || 'mọi nhà cung cấp vision đều không phản hồi') + '. App KHÔNG chuyển sang AI text-only vì AI đó không nhìn thấy chứng từ; hãy thử lại sau ít phút hoặc nhập tay.')
+            : ((lastErr && lastErr.message) || 'Tất cả nhà cung cấp AI trên Cloudflare đều không phản hồi.'),
+          code: hasImages ? 'OCR_VISION_UNAVAILABLE' : 'AI_UNAVAILABLE',
           tried
         }, 502, request, env);
       }
