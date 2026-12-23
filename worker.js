@@ -1113,6 +1113,117 @@ async function handleAdminUsers(request, env, account, path) {
   return jsonResp({ error: 'Endpoint quản trị không tồn tại.' }, 404, request, env);
 }
 
+
+// ---------- Cloud AI Proxy (v2.4.0 — Secrets stay on Cloudflare) ----------
+function getCloudAiProviders(env) {
+  return [
+    {
+      provider: 'gemini',
+      configured: Boolean(env.GEMINI_API_KEY && String(env.GEMINI_API_KEY).trim()),
+      default_model: String(env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      supports_images: true
+    },
+    {
+      provider: 'groq',
+      configured: Boolean(env.GROQ_API_KEY && String(env.GROQ_API_KEY).trim()),
+      default_model: String(env.GROQ_MODEL || 'openai/gpt-oss-120b').trim(),
+      supports_images: false
+    },
+    {
+      provider: 'kilo',
+      configured: Boolean(env.KILO_API_KEY && String(env.KILO_API_KEY).trim()),
+      default_model: String(env.KILO_MODEL || 'anthropic/claude-sonnet-4.5').trim(),
+      supports_images: false
+    },
+    {
+      provider: 'openrouter',
+      configured: Boolean(env.OPENROUTER_API_KEY && String(env.OPENROUTER_API_KEY).trim()),
+      default_model: String(env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
+      supports_images: false
+    },
+    {
+      provider: 'openai',
+      configured: Boolean(env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()),
+      default_model: String(env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
+      supports_images: true
+    },
+    {
+      provider: 'anthropic',
+      configured: Boolean(env.ANTHROPIC_API_KEY && String(env.ANTHROPIC_API_KEY).trim()),
+      default_model: String(env.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022').trim(),
+      supports_images: true
+    }
+  ];
+}
+
+async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature }) {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 35000);
+  const imgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
+  try {
+    if (provider === 'gemini') {
+      const key = String(env.GEMINI_API_KEY || '').trim();
+      const parts = [{ text: (system ? system + '\n\n' : '') + userText }];
+      imgs.forEach((d) => {
+        const m = String(d || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (m) parts.push({ inline_data: { mime_type: m[1], data: m[2] } });
+      });
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Gemini (${res.status})`);
+      return ((data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || []).map((x) => x.text || '').join('\n');
+    }
+    if (provider === 'anthropic') {
+      const key = String(env.ANTHROPIC_API_KEY || '').trim();
+      const content = [];
+      imgs.forEach((d) => {
+        const m = String(d || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
+      });
+      content.push({ type: 'text', text: userText });
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model, max_tokens: maxTokens, temperature, system: system || '', messages: [{ role: 'user', content }] })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
+      return (data.content || []).map((c) => c.text || '').join('\n');
+    }
+    const map = {
+      groq: { url: 'https://api.groq.com/openai/v1/chat/completions', key: String(env.GROQ_API_KEY || '').trim() },
+      kilo: { url: 'https://ai-gateway.kilo.ai/api/v1/chat/completions', key: String(env.KILO_API_KEY || '').trim() },
+      openrouter: { url: 'https://openrouter.ai/api/v1/chat/completions', key: String(env.OPENROUTER_API_KEY || '').trim() },
+      openai: { url: 'https://api.openai.com/v1/chat/completions', key: String(env.OPENAI_API_KEY || '').trim() }
+    };
+    const cfg = map[provider];
+    if (!cfg || !cfg.key) throw new Error(`Provider "${provider}" chưa được cấu hình secret trên Cloudflare.`);
+    const userContent = (imgs.length && provider === 'openai')
+      ? [{ type: 'text', text: userText }, ...imgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
+      : userText;
+    const messages = system
+      ? [{ role: 'system', content: system }, { role: 'user', content: userContent }]
+      : [{ role: 'user', content: userContent }];
+    const res = await fetch(cfg.url, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.key}` },
+      body: JSON.stringify({ model, temperature, max_tokens: maxTokens, messages })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
+    return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error(`Quá thời gian chờ AI (${provider}, 35s).`);
+    throw err;
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -1122,7 +1233,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.3.5', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.0', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1500,6 +1611,66 @@ export default {
             ...corsHeaders(request, env),
           }
         });
+      }
+
+      // --- Cloud AI Proxy (v2.4.0 — user dang nhap la dung duoc ngay) ---
+      if (request.method === 'GET' && path === '/api/ai/status') {
+        const providers = getCloudAiProviders(env);
+        return jsonResp({
+          ok: true,
+          any_configured: providers.some((p) => p.configured),
+          providers
+        }, 200, request, env);
+      }
+      if (request.method === 'POST' && path === '/api/ai/chat') {
+        const body = await readJson(request, MAX_BODY_BYTES);
+        if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
+        const userText = String((body && body.userText) || '').trim();
+        if (!userText) return jsonResp({ error: 'Thiếu nội dung câu hỏi (userText).' }, 400, request, env);
+        const system = String((body && body.system) || '').slice(0, 8000);
+        const imagesBase64 = Array.isArray(body && body.imagesBase64) ? body.imagesBase64.slice(0, 4) : [];
+        const rawMax = Number(body && body.maxTokens);
+        const maxTokens = (Number.isFinite(rawMax) && rawMax >= 128) ? Math.min(8192, Math.floor(rawMax)) : 4096;
+        const rawTemp = Number(body && body.temperature);
+        const temperature = (Number.isFinite(rawTemp) && rawTemp >= 0 && rawTemp <= 1.2) ? rawTemp : 0.2;
+        const reqProvider = String((body && body.provider) || '').trim().toLowerCase();
+        const reqModel = String((body && body.model) || '').trim();
+
+        const available = getCloudAiProviders(env).filter((p) => p.configured);
+        if (!available.length) {
+          return jsonResp({
+            error: 'Chưa gắn API Key AI nào trong Cloudflare Worker Secrets. Thêm GEMINI_API_KEY, GROQ_API_KEY hoặc KILO_API_KEY rồi thử lại.',
+            code: 'NO_AI_SECRETS'
+          }, 503, request, env);
+        }
+        const ordered = [];
+        if (reqProvider) {
+          const hit = available.find((p) => p.provider === reqProvider);
+          if (hit) ordered.push({ provider: hit.provider, model: reqModel || hit.default_model });
+        }
+        available.forEach((p) => {
+          if (!ordered.some((x) => x.provider === p.provider)) {
+            ordered.push({ provider: p.provider, model: p.default_model });
+          }
+        });
+        const tried = [];
+        let lastErr = null;
+        for (const c of ordered) {
+          try {
+            const text = await callCloudAiProvider(env, {
+              provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
+            });
+            await writeLog(env, account.id, 'ai_chat', `${c.provider}/${c.model} (${userText.length} ký tự, ${imagesBase64.length} ảnh)`);
+            return jsonResp({ ok: true, provider: c.provider, model: c.model, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
+          } catch (err) {
+            lastErr = err;
+            tried.push({ provider: c.provider, ok: false, error: err && err.message ? err.message : String(err) });
+          }
+        }
+        return jsonResp({
+          error: (lastErr && lastErr.message) || 'Tất cả nhà cung cấp AI trên Cloudflare đều không phản hồi.',
+          tried
+        }, 502, request, env);
       }
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
