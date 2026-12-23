@@ -1,5 +1,5 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.4 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.6 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
@@ -1406,13 +1406,13 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.4 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.6 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
       provider: 'gemini',
       configured: Boolean(env.GEMINI_API_KEY && String(env.GEMINI_API_KEY).trim()),
-      default_model: String(env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+      default_model: String(env.GEMINI_MODEL || 'gemini-3.8-flash').trim(),
       supports_images: true
     },
     {
@@ -1463,14 +1463,29 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
         const m = String(d || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
         if (m) parts.push({ inline_data: { mime_type: m[1], data: m[2] } });
       });
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: 'POST', signal: ctrl.signal,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Gemini (${res.status})`);
-      return ((data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || []).map((x) => x.text || '').join('\n');
+      const gemModels = Array.from(new Set([model, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'].filter(Boolean)));
+      let gemErr = null;
+      for (const gm of gemModels) {
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm)}:generateContent`, {
+            method: 'POST', signal: ctrl.signal,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            gemErr = new Error((data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`);
+            continue;
+          }
+          const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+          const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
+          if (txt) return txt;
+          gemErr = new Error(`Gemini ${gm} trả về rỗng`);
+        } catch (err) {
+          gemErr = err;
+        }
+      }
+      throw gemErr || new Error('Gemini không phản hồi');
     }
     if (provider === 'anthropic') {
       const key = String(env.ANTHROPIC_API_KEY || '').trim();
@@ -1528,7 +1543,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.4', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.6', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1635,7 +1650,7 @@ export default {
           .bind(account.id, now.toISOString()).run();
         let code = ''; let codeHash = '';
         for (let i = 0; i < 20; i++) {
-          code = String(Math.floor(100000 + Math.random() * 900000));
+          const _codeBuf = new Uint32Array(1); crypto.getRandomValues(_codeBuf); code = String(100000 + (_codeBuf[0] % 900000));
           codeHash = await sha256Hex('link:' + code);
           const exists = await env.DB.prepare('SELECT code_hash FROM link_codes WHERE code_hash = ?')
             .bind(codeHash).first();
@@ -1806,12 +1821,16 @@ export default {
           const rawBase = it.base_updated_at ? String(it.base_updated_at) : '';
           const parsedBase = rawBase ? Date.parse(rawBase) : NaN;
           const baseUpdatedAt = (rawBase && Number.isFinite(parsedBase) && parsedBase <= Date.now() + 5 * 60000) ? new Date(parsedBase).toISOString() : '';
-          if (baseUpdatedAt) {
-            const cur = await env.DB.prepare(
-              'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
-            ).bind(account.id, it.store, String(it.id)).first();
-            if (cur && String(cur.updated_at) > baseUpdatedAt) {
-              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at });
+          const cur = await env.DB.prepare(
+            'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
+          ).bind(account.id, it.store, String(it.id)).first();
+          if (cur && !it.force) {
+            if (!baseUpdatedAt) {
+              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at, reason: 'missing_base_updated_at' });
+              continue;
+            }
+            if (String(cur.updated_at) > baseUpdatedAt) {
+              conflicts.push({ store: it.store, id: String(it.id), server_updated_at: cur.updated_at, reason: 'stale_base_updated_at' });
               continue;
             }
           }
@@ -1908,7 +1927,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.4 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.6 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
