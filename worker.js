@@ -16,7 +16,7 @@ const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const SESSION_DAYS = 14;
 const PBKDF2_ITERATIONS = 100000; // Cloudflare Workers cap PBKDF2 at 100000 iterations
-let schemaPromise = null;
+let schemaReady = false;
 
 function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
@@ -124,8 +124,7 @@ async function tableColumns(env, table) {
   return (res.results || []).map((r) => r.name);
 }
 async function ensureSchema(env) {
-  if (!schemaPromise) {
-    schemaPromise = (async () => {
+  if (schemaReady) return;
       await env.DB.batch([
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
@@ -195,9 +194,7 @@ async function ensureSchema(env) {
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_telegram_links_account ON telegram_links(account_id)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
-    })().catch((err) => { schemaPromise = null; throw err; });
-  }
-  return schemaPromise;
+  schemaReady = true;
 }
 async function writeLog(env, accountId, action, detail) {
   try {
@@ -1114,7 +1111,7 @@ async function handleAdminUsers(request, env, account, path) {
 }
 
 
-// ---------- Cloud AI Proxy (v2.4.0 — Secrets stay on Cloudflare) ----------
+// ---------- Cloud AI Proxy (v2.4.1 — Secrets stay on Cloudflare) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -1233,7 +1230,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.0', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.1', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
@@ -1613,7 +1610,7 @@ export default {
         });
       }
 
-      // --- Cloud AI Proxy (v2.4.0 — user dang nhap la dung duoc ngay) ---
+      // --- Cloud AI Proxy (v2.4.1 — user dang nhap la dung duoc ngay) ---
       if (request.method === 'GET' && path === '/api/ai/status') {
         const providers = getCloudAiProviders(env);
         return jsonResp({
