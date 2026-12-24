@@ -1978,6 +1978,16 @@ export default {
           `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
         return jsonResp({ ok: true, key, size: bin.length }, 201, request, env);
       }
+      if (request.method === 'DELETE' && path.startsWith('/api/files/')) {
+        const key = safeDecodePathParam(path.slice('/api/files/'.length));
+        if (key === null) return jsonResp({ error: 'Khóa file không hợp lệ.' }, 400, request, env);
+        if (!key.startsWith(`evidence/${account.id}/`)) {
+          return jsonResp({ error: 'Không tìm thấy file trong tài khoản này.' }, 404, request, env);
+        }
+        await env.FILES.delete(key);
+        await writeLog(env, account.id, 'file_delete', key);
+        return jsonResp({ ok: true, deleted: key }, 200, request, env);
+      }
       if (request.method === 'GET' && path.startsWith('/api/files/')) {
         const key = safeDecodePathParam(path.slice('/api/files/'.length));
         if (key === null) return jsonResp({ error: 'Khóa file không hợp lệ.' }, 400, request, env);
