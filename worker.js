@@ -990,10 +990,11 @@ async function aiScreen(env, account, question) {
   let lastErr = null;
   for (const p of providers) {
     try {
-      const text = await callCloudAiProvider(env, {
+      const aiOut = await callCloudAiProvider(env, {
         provider: p.provider, model: p.default_model, system, userText,
         imagesBase64: [], maxTokens: 1200, temperature: 0.2,
       });
+      const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
       if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
       // Slot already reserved atomically in checkAiRateLimit
       return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,
@@ -2065,12 +2066,14 @@ export default {
         let lastErr = null;
         for (const c of ordered) {
           try {
-            const text = await callCloudAiProvider(env, {
+            const aiOut = await callCloudAiProvider(env, {
               provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
             });
+            const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
+            const actualModel = (aiOut && typeof aiOut === 'object' && aiOut.actualModel) ? aiOut.actualModel : c.model;
             if (!text || !String(text).trim()) throw new Error(`AI ${c.provider} trả về nội dung rỗng.`);
             // Slot already reserved atomically in checkAiRateLimit
-            return jsonResp({ ok: true, provider: c.provider, model: c.model, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
+            return jsonResp({ ok: true, provider: c.provider, model: actualModel, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
           } catch (err) {
             lastErr = err;
             tried.push({ provider: c.provider, ok: false, error: err && err.message ? err.message : String(err) });
