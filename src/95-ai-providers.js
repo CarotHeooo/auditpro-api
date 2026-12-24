@@ -1,0 +1,138 @@
+
+
+// ---------- Cloud AI Proxy (v2.4.9 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+function getCloudAiProviders(env) {
+  return [
+    {
+      provider: 'gemini',
+      configured: Boolean(env.GEMINI_API_KEY && String(env.GEMINI_API_KEY).trim()),
+      default_model: String(env.GEMINI_MODEL || 'gemini-3.8-flash').trim(),
+      supports_images: true
+    },
+    {
+      provider: 'groq',
+      configured: Boolean(env.GROQ_API_KEY && String(env.GROQ_API_KEY).trim()),
+      default_model: String(env.GROQ_MODEL || 'openai/gpt-oss-120b').trim(),
+      vision_model: String(env.GROQ_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.GROQ_VISION_MODEL || '').trim())
+    },
+    {
+      provider: 'kilo',
+      configured: Boolean(env.KILO_API_KEY && String(env.KILO_API_KEY).trim()),
+      default_model: String(env.KILO_MODEL || 'anthropic/claude-sonnet-4.5').trim(),
+      vision_model: String(env.KILO_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.KILO_VISION_MODEL || '').trim())
+    },
+    {
+      provider: 'openrouter',
+      configured: Boolean(env.OPENROUTER_API_KEY && String(env.OPENROUTER_API_KEY).trim()),
+      default_model: String(env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
+      vision_model: String(env.OPENROUTER_VISION_MODEL || '').trim(),
+      supports_images: Boolean(String(env.OPENROUTER_VISION_MODEL || '').trim())
+    },
+    {
+      provider: 'openai',
+      configured: Boolean(env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()),
+      default_model: String(env.OPENAI_MODEL || 'gpt-4o-mini').trim(),
+      supports_images: true
+    },
+    {
+      provider: 'anthropic',
+      configured: Boolean(env.ANTHROPIC_API_KEY && String(env.ANTHROPIC_API_KEY).trim()),
+      default_model: String(env.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022').trim(),
+      supports_images: true
+    }
+  ];
+}
+
+async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature }) {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 35000);
+  const imgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
+  try {
+    if (provider === 'gemini') {
+      const key = String(env.GEMINI_API_KEY || '').trim();
+      const parts = [{ text: (system ? system + '\n\n' : '') + userText }];
+      imgs.forEach((d) => {
+        const m = String(d || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (m) parts.push({ inline_data: { mime_type: m[1], data: m[2] } });
+      });
+      const gemModels = Array.from(new Set([model, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'].filter(Boolean)));
+      let gemErr = null;
+      for (const gm of gemModels) {
+        const gmCtrl = new AbortController();
+        const gmTid = setTimeout(() => gmCtrl.abort(), 15000);
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm)}:generateContent`, {
+            method: 'POST', signal: gmCtrl.signal,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            gemErr = new Error((data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`);
+            continue;
+          }
+          const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+          const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
+          if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
+          gemErr = new Error(`Gemini ${gm} trả về rỗng`);
+        } catch (err) {
+          gemErr = err;
+        } finally {
+          clearTimeout(gmTid);
+        }
+      }
+      throw gemErr || new Error('Gemini không phản hồi');
+    }
+    if (provider === 'anthropic') {
+      const key = String(env.ANTHROPIC_API_KEY || '').trim();
+      const content = [];
+      imgs.forEach((d) => {
+        const m = String(d || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
+      });
+      content.push({ type: 'text', text: userText });
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model, max_tokens: maxTokens, temperature, system: system || '', messages: [{ role: 'user', content }] })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
+      return (data.content || []).map((c) => c.text || '').join('\n');
+    }
+    const map = {
+      groq: { url: 'https://api.groq.com/openai/v1/chat/completions', key: String(env.GROQ_API_KEY || '').trim() },
+      kilo: { url: 'https://ai-gateway.kilo.ai/api/v1/chat/completions', key: String(env.KILO_API_KEY || '').trim() },
+      openrouter: { url: 'https://openrouter.ai/api/v1/chat/completions', key: String(env.OPENROUTER_API_KEY || '').trim() },
+      openai: { url: 'https://api.openai.com/v1/chat/completions', key: String(env.OPENAI_API_KEY || '').trim() }
+    };
+    const cfg = map[provider];
+    if (!cfg || !cfg.key) throw new Error(`Provider "${provider}" chưa được cấu hình secret trên Cloudflare.`);
+    const requestedImgCount = Array.isArray(imagesBase64) ? imagesBase64.length : 0;
+    const safeImgs = imgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url));
+    if (requestedImgCount > 0 && safeImgs.length < requestedImgCount) {
+      throw new Error('Ảnh đính kèm không hợp lệ hoặc dùng URL ngoài không được phép (chỉ nhận data:image/* base64) — từ chối chạy kiểu text-only.');
+    }
+    const userContent = safeImgs.length
+      ? [{ type: 'text', text: userText }, ...safeImgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
+      : userText;
+    const messages = system
+      ? [{ role: 'system', content: system }, { role: 'user', content: userContent }]
+      : [{ role: 'user', content: userContent }];
+    const res = await fetch(cfg.url, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.key}` },
+      body: JSON.stringify({ model, temperature, max_tokens: maxTokens, messages })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
+    return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error(`Quá thời gian chờ AI (${provider}, 35s).`);
+    throw err;
+  } finally {
+    clearTimeout(tid);
+  }
+}
