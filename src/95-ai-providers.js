@@ -63,14 +63,17 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
         const gmCtrl = new AbortController();
         const gmTid = setTimeout(() => gmCtrl.abort(), 15000);
         try {
-          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm)}:generateContent`, {
+          const gemBase = String(env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com').trim().replace(/\/+$/, '');
+          const res = await fetch(`${gemBase}/v1beta/models/${encodeURIComponent(gm)}:generateContent`, {
             method: 'POST', signal: gmCtrl.signal,
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
             body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
-            gemErr = new Error((data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`);
+            const msg = (data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`;
+            gemErr = new Error(msg);
+            if (/location is not supported/i.test(msg)) break;
             continue;
           }
           const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
