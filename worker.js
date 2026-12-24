@@ -1389,7 +1389,7 @@ async function handleAdminUsers(request, env, account, path) {
   }
   const m = path.match(/^\/api\/admin\/users\/([^/]+)(\/reset-password)?$/);
   if (!m) return jsonResp({ error: 'Endpoint quản trị không tồn tại.' }, 404, request, env);
-  const targetId = decodeURIComponent(m[1]);
+  let targetId; try { targetId = decodeURIComponent(m[1]); } catch (_) { return jsonResp({ error: 'ID tài khoản không hợp lệ.' }, 400, request, env); }
   const target = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(targetId).first();
   if (!target) return jsonResp({ error: 'Không tìm thấy tài khoản.' }, 404, request, env);
   if (request.method === 'POST' && m[2]) {
@@ -1578,6 +1578,10 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
   }
 }
 
+function safeDecodePathParam(raw) {
+  try { return decodeURIComponent(raw); } catch (_) { return null; }
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -1642,7 +1646,8 @@ export default {
         return jsonResp({ ok: true, current_session_id: account.session_id, sessions: list.results || [] }, 200, request, env);
       }
       if (request.method === 'DELETE' && path.startsWith('/api/auth/sessions/')) {
-        const sid = decodeURIComponent(path.slice('/api/auth/sessions/'.length));
+        const sid = safeDecodePathParam(path.slice('/api/auth/sessions/'.length));
+        if (sid === null) return jsonResp({ error: 'ID phiên không hợp lệ.' }, 400, request, env);
         await env.DB.prepare('DELETE FROM sessions WHERE id = ? AND account_id = ?').bind(sid, account.id).run();
         return jsonResp({ ok: true, revoked: sid }, 200, request, env);
       }
@@ -1800,7 +1805,8 @@ export default {
         return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
       }
       if (request.method === 'DELETE' && path.startsWith('/api/backup/')) {
-        const id = decodeURIComponent(path.slice('/api/backup/'.length));
+        const id = safeDecodePathParam(path.slice('/api/backup/'.length));
+        if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
         if (meta.r2_key) await env.FILES.delete(meta.r2_key);
@@ -1830,7 +1836,8 @@ export default {
         return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles }, 200, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/backup/')) {
-        const id = decodeURIComponent(path.slice('/api/backup/'.length));
+        const id = safeDecodePathParam(path.slice('/api/backup/'.length));
+        if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?')
           .bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
@@ -1843,9 +1850,13 @@ export default {
             `🚨 <b>Cảnh báo toàn vẹn backup</b>\nID: <code>${esc(id)}</code>\nSHA-256 không khớp!`);
           return jsonResp({ error: 'Cảnh báo toàn vẹn: SHA-256 không khớp!' }, 500, request, env);
         }
+        let parsedData;
+        try { parsedData = JSON.parse(text); } catch (_) {
+          return jsonResp({ error: 'Dữ liệu bản sao lưu không phải JSON hợp lệ.' }, 500, request, env);
+        }
         return jsonResp({ ok: true, id: meta.id, schema_version: meta.schema_version,
           checksum_sha256: actualSha, record_count: meta.record_count,
-          created_at: meta.created_at, data: JSON.parse(text) }, 200, request, env);
+          created_at: meta.created_at, data: parsedData }, 200, request, env);
       }
 
       // --- Sync theo tai khoan ---
@@ -1963,7 +1974,8 @@ export default {
         return jsonResp({ ok: true, key, size: bin.length }, 201, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/files/')) {
-        const key = decodeURIComponent(path.slice('/api/files/'.length));
+        const key = safeDecodePathParam(path.slice('/api/files/'.length));
+        if (key === null) return jsonResp({ error: 'Khóa file không hợp lệ.' }, 400, request, env);
         if (!key.startsWith(`evidence/${account.id}/`)) {
           return jsonResp({ error: 'Không tìm thấy file trong tài khoản này.' }, 404, request, env);
         }
