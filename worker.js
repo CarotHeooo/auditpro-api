@@ -689,6 +689,9 @@ async function createSnapshotBackup(env, account, note) {
   const checksum = await sha256Hex(serialized);
   const now = nowISO();
   const truncated = (res.results || []).length >= 10000;
+  if (truncated) {
+    throw new Error('Dữ liệu vượt giới hạn snapshot Telegram (10.000 bản ghi) — từ chối tạo backup cắt cụt. Hãy sao lưu từ web AuditPro.');
+  }
   const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
   const r2Key = `backups/${account.id}/${id}.json`;
   await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
@@ -807,7 +810,8 @@ async function loadAccountingSnapshot(env, account) {
       vatIn += vatAmt;
       if (amt >= 5000000 && r > 0) {
         const pay = String(v.paymentMethod || v.payMethod || v.paymentType || '').trim().toLowerCase();
-        const isBank = pay === '112' || pay.includes('chuyển khoản') || pay.includes('chuyen khoan') || pay.includes('ngân hàng') || pay.includes('bank') || pay.includes('ck');
+        const isNegatedBank = /chưa\s*(chuyển khoản|chuyen khoan|ck|thanh toán)/i.test(pay) || /chua\s*(chuyen khoan|ck|thanh toan)/i.test(pay);
+        const isBank = !isNegatedBank && (pay === '112' || pay.includes('chuyển khoản') || pay.includes('chuyen khoan') || pay.includes('ngân hàng') || pay.includes('bank') || /\bck\b/.test(pay));
         const isCash = !pay || pay === '111' || pay.includes('tiền mặt') || pay.includes('tien mat') || pay === 'cash';
         if (!isBank && isCash) {
           cashRiskCount += 1;
@@ -1153,8 +1157,11 @@ async function handleTelegram(request, env) {
       const fails = await env.DB.prepare(
         'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
       ).bind(attemptKey, sinceIso).first();
-      if (fails && Number(fails.c) >= 5) {
-        await sendTelegramTo(env, chatId, '⏳ Bạn đã nhập sai mã liên kết quá 5 lần trong 15 phút. Vui lòng thử lại sau.');
+      const globalFails = await env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key LIKE 'tglink:%' AND success = 0 AND attempted_at > ?"
+      ).bind(sinceIso).first();
+      if ((fails && Number(fails.c) >= 5) || (globalFails && Number(globalFails.c) >= 20)) {
+        await sendTelegramTo(env, chatId, '⏳ Quá nhiều lần nhập sai mã liên kết trong 15 phút. Vui lòng thử lại sau.');
         return new Response('OK');
       }
       const code = arg.replace(/\D/g, '');
@@ -1175,17 +1182,22 @@ async function handleTelegram(request, env) {
         return new Response('OK');
       }
       const now = nowISO();
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO telegram_links (chat_id, account_id, telegram_user_id, telegram_username, linked_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(chat_id) DO UPDATE SET account_id = excluded.account_id,
-             telegram_user_id = excluded.telegram_user_id,
-             telegram_username = excluded.telegram_username, linked_at = excluded.linked_at`
-        ).bind(chatId, row.account_id, String((msg.from && msg.from.id) || ''),
-          String((msg.from && msg.from.username) || ''), now),
-        env.DB.prepare('UPDATE link_codes SET used_at = ? WHERE code_hash = ?').bind(now, codeHash),
-      ]);
+      // Atomic single-use claim: chống 2 chat dùng lại cùng mã liên kết khi gửi đồng thời
+      const claimRes = await env.DB.prepare(
+        'UPDATE link_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?'
+      ).bind(now, codeHash, now).run();
+      if (Number((claimRes && claimRes.meta && claimRes.meta.changes) || 0) < 1) {
+        await sendTelegramTo(env, chatId, '❌ Mã liên kết đã được sử dụng hoặc hết hạn. Tạo mã mới trong AuditPro.');
+        return new Response('OK');
+      }
+      await env.DB.prepare(
+        `INSERT INTO telegram_links (chat_id, account_id, telegram_user_id, telegram_username, linked_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET account_id = excluded.account_id,
+           telegram_user_id = excluded.telegram_user_id,
+           telegram_username = excluded.telegram_username, linked_at = excluded.linked_at`
+      ).bind(chatId, row.account_id, String((msg.from && msg.from.id) || ''),
+        String((msg.from && msg.from.username) || ''), now).run();
       await writeLog(env, row.account_id, 'telegram_link', `chat ${chatId}`);
       const account = await getLinkedAccount(env, chatId);
       const screen = menuScreen(env, chatType, account);
@@ -1504,7 +1516,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
           }
           const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
           const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
-          if (txt) return txt;
+          if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
           gemErr = err;
@@ -1539,8 +1551,13 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     };
     const cfg = map[provider];
     if (!cfg || !cfg.key) throw new Error(`Provider "${provider}" chưa được cấu hình secret trên Cloudflare.`);
-    const userContent = imgs.length
-      ? [{ type: 'text', text: userText }, ...imgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
+    const requestedImgCount = Array.isArray(imagesBase64) ? imagesBase64.length : 0;
+    const safeImgs = imgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url));
+    if (requestedImgCount > 0 && safeImgs.length < requestedImgCount) {
+      throw new Error('Ảnh đính kèm không hợp lệ hoặc dùng URL ngoài không được phép (chỉ nhận data:image/* base64) — từ chối chạy kiểu text-only.');
+    }
+    const userContent = safeImgs.length
+      ? [{ type: 'text', text: userText }, ...safeImgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
       : userText;
     const messages = system
       ? [{ role: 'system', content: system }, { role: 'user', content: userContent }]
@@ -1746,7 +1763,8 @@ export default {
 
       // --- Backup theo tai khoan ---
       if (request.method === 'POST' && path === '/api/backup') {
-        const body = await readJson(request);
+        const body = await readJson(request, MAX_JSON_BYTES);
+        if (body && body.__bodyTooLarge) return jsonResp({ error: 'Bản sao lưu vượt giới hạn 5 MB.' }, 413, request, env);
         if (!body) return jsonResp({ error: 'JSON không hợp lệ.' }, 400, request, env);
         const dataObj = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : body;
         if (!dataObj || !Array.isArray(dataObj.audits) || !Array.isArray(dataObj.findings)) {
@@ -1975,6 +1993,10 @@ export default {
         }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/ai/chat') {
+        const body = await readJson(request, MAX_BODY_BYTES);
+        if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
+        const userText = String((body && body.userText) || '').trim().slice(0, 80000);
+        if (!userText) return jsonResp({ error: 'Thiếu nội dung câu hỏi (userText).' }, 400, request, env);
         const rl = await checkAiRateLimit(env, account.id, 'telegram_ai');
         if (!rl.ok) {
           return new Response(JSON.stringify({ error: rl.msg, code: 'RATE_LIMITED', retry_after: rl.retryAfter }), {
@@ -1986,10 +2008,6 @@ export default {
             },
           });
         }
-        const body = await readJson(request, MAX_BODY_BYTES);
-        if (body && body.__bodyTooLarge) return jsonResp({ error: 'Nội dung gửi AI vượt giới hạn kích thước.' }, 413, request, env);
-        const userText = String((body && body.userText) || '').trim().slice(0, 80000);
-        if (!userText) return jsonResp({ error: 'Thiếu nội dung câu hỏi (userText).' }, 400, request, env);
         const clientSystem = String((body && body.system) || '').slice(0, 8000);
         const system = 'Bạn là AI kế toán/kiểm toán của AuditPro. Trả lời tiếng Việt, không bịa số liệu, căn cứ pháp lý hoặc chứng từ không có trong dữ liệu được cung cấp. Chỉ dùng mô tả vai trò sau trong phạm vi kế toán/kiểm toán:\n' + clientSystem;
         const imagesBase64 = Array.isArray(body && body.imagesBase64) ? body.imagesBase64.slice(0, 4) : [];
