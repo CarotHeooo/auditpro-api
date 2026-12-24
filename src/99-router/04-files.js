@@ -1,4 +1,13 @@
       // --- Files R2 theo tai khoan ---
+      if (request.method === 'GET' && path === '/api/files') {
+        const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200 });
+        const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => ({
+          key: o.key,
+          size: o.size,
+          uploaded: o.uploaded ? (typeof o.uploaded === 'string' ? o.uploaded : new Date(o.uploaded).toISOString()) : null
+        }));
+        return jsonResp({ ok: true, files }, 200, request, env);
+      }
       if (request.method === 'POST' && path === '/api/files/upload') {
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'File upload vượt giới hạn kích thước.' }, 413, request, env);
