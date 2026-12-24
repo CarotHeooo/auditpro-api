@@ -40,8 +40,8 @@
         let id; try { id = decodeURIComponent(path.slice('/api/backup/'.length)); } catch (_) { return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env); }
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
-        if (meta.r2_key) await env.FILES.delete(meta.r2_key);
         await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
+        if (meta.r2_key) { try { await env.FILES.delete(meta.r2_key); } catch (_) {} }
         await writeLog(env, account.id, 'backup_delete', id);
         return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
       }

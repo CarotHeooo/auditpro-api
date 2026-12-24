@@ -12,7 +12,8 @@
         catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
         const check = verifyUploadBytes(name, contentType, bin);
         if (!check.ok) return jsonResp({ error: check.error }, 400, request, env);
-        const key = `evidence/${account.id}/${Date.now()}_${name}`;
+        const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
+        const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
         await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
         await notifyAccount(ctx, env, account.id,
