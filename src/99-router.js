@@ -230,8 +230,8 @@ export default {
         if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
-        if (meta.r2_key) await env.FILES.delete(meta.r2_key);
         await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
+        if (meta.r2_key) { try { await env.FILES.delete(meta.r2_key); } catch (_) {} }
         await writeLog(env, account.id, 'backup_delete', id);
         return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
       }
@@ -387,7 +387,8 @@ export default {
         catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
         const check = verifyUploadBytes(name, contentType, bin);
         if (!check.ok) return jsonResp({ error: check.error }, 400, request, env);
-        const key = `evidence/${account.id}/${Date.now()}_${name}`;
+        const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
+        const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
         await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
         await notifyAccount(ctx, env, account.id,
@@ -482,12 +483,14 @@ export default {
         let lastErr = null;
         for (const c of ordered) {
           try {
-            const text = await callCloudAiProvider(env, {
+            const aiOut = await callCloudAiProvider(env, {
               provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
             });
+            const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
+            const actualModel = (aiOut && typeof aiOut === 'object' && aiOut.actualModel) ? aiOut.actualModel : c.model;
             if (!text || !String(text).trim()) throw new Error(`AI ${c.provider} trả về nội dung rỗng.`);
             // Slot already reserved atomically in checkAiRateLimit
-            return jsonResp({ ok: true, provider: c.provider, model: c.model, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
+            return jsonResp({ ok: true, provider: c.provider, model: actualModel, text, tried: [...tried, { provider: c.provider, ok: true }] }, 200, request, env);
           } catch (err) {
             lastErr = err;
             tried.push({ provider: c.provider, ok: false, error: err && err.message ? err.message : String(err) });
