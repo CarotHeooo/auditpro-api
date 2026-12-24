@@ -12,7 +12,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.9', stores: ALLOWED_STORES.size,
+      return jsonResp({ ok: true, service: 'auditpro-backend', version: '2.4.13', stores: ALLOWED_STORES.size,
         auth: 'admin-created-accounts', registration: false,
         telegram: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()) }, 200, request, env);
     }
