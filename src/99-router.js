@@ -244,17 +244,25 @@ export default {
         return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
       }
       if (request.method === 'DELETE' && path === '/api/cloud-data') {
+        const includeAccounting = url.searchParams.get('includeAccounting') === '1';
         const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
         await env.DB.prepare('DELETE FROM records WHERE account_id = ?').bind(account.id).run();
         let deletedFiles = 0;
+        let preservedAccounting = 0;
         let cursor;
         do {
           const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, cursor });
-          for (const obj of (listed.objects || [])) { await env.FILES.delete(obj.key); deletedFiles++; }
+          for (const obj of (listed.objects || [])) {
+            const k = String(obj.key || '');
+            const isAcctBackup = /\/accounting[_-]/i.test(k) || k.includes('accounting-pro/');
+            if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
+            await env.FILES.delete(k);
+            deletedFiles++;
+          }
           cursor = listed.truncated ? listed.cursor : undefined;
         } while (cursor);
-        await writeLog(env, account.id, 'cloud_data_delete', `${Number(cnt && cnt.n) || 0} records, ${deletedFiles} files`);
-        return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles }, 200, request, env);
+        await writeLog(env, account.id, 'cloud_data_delete', `${Number(cnt && cnt.n) || 0} records, ${deletedFiles} files, kept ${preservedAccounting} acct backups`);
+        return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles, preserved_accounting_files: preservedAccounting }, 200, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/backup/')) {
         const id = safeDecodePathParam(path.slice('/api/backup/'.length));
@@ -287,11 +295,15 @@ export default {
         const items = body && Array.isArray(body.items) ? body.items : [];
         if (!items.length) return jsonResp({ ok: true, upserted: 0, conflicts: [], server_time: nowISO() }, 200, request, env);
         if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
+        // T3: Kiểm tra toàn bộ bản ghi trước khi ghi DB để tránh ghi dở dang
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
+            return jsonResp({ error: `Bản ghi #${i + 1}: store hoặc id không hợp lệ (${it && it.store}/${it && it.id}). Chưa ghi bản ghi nào.` }, 400, request, env);
+          }
+        }
         const now = nowISO(); const stmts = []; const conflicts = [];
         for (const it of items) {
-          if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
-            return jsonResp({ error: `Store hoặc id không hợp lệ: ${it && it.store}/${it && it.id}` }, 400, request, env);
-          }
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
           // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
           const serverUpdatedAt = now;
@@ -374,6 +386,15 @@ export default {
       }
 
       // --- Files R2 theo tai khoan ---
+      if (request.method === 'GET' && path === '/api/files') {
+        const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200 });
+        const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => ({
+          key: o.key,
+          size: o.size,
+          uploaded: o.uploaded ? (typeof o.uploaded === 'string' ? o.uploaded : new Date(o.uploaded).toISOString()) : null
+        }));
+        return jsonResp({ ok: true, files }, 200, request, env);
+      }
       if (request.method === 'POST' && path === '/api/files/upload') {
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'File upload vượt giới hạn kích thước.' }, 413, request, env);

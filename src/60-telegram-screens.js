@@ -1,0 +1,286 @@
+async function overviewScreen(env, account) {
+  const res = await env.DB.prepare(
+    "SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' GROUP BY store"
+  ).bind(account.id).all();
+  const counts = {}; let total = 0;
+  for (const r of (res.results || [])) { counts[r.store] = r.c; total += r.c; }
+  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
+  const last = await env.DB.prepare(
+    'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+  return {
+    text: ['📊 <b>Tổng quan AuditPro</b>', `Tài khoản: <b>@${esc(account.username)}</b>`,
+      `🗂 Cuộc kiểm toán: <b>${counts.audits || 0}</b>`, `⚠️ Phát hiện: <b>${counts.findings || 0}</b>`,
+      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Tổng bản ghi: <b>${total}</b>`,
+      `💾 Backup: <b>${b ? b.c : 0}</b> bản`,
+      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.'].join('\n'),
+    keyboard: { inline_keyboard: [
+      [btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')],
+      [btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký', 'logs')], menuRow()] },
+  };
+}
+async function statsScreen(env, account) {
+  const res = await env.DB.prepare(
+    "SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' GROUP BY store ORDER BY store"
+  ).bind(account.id).all();
+  const rows = res.results || [];
+  return {
+    text: rows.length ? '📊 <b>Bản ghi theo store</b>\n' + rows.map((x) => `• ${esc(x.store)}: <b>${x.c}</b>`).join('\n')
+      : 'Chưa có bản ghi nào trong tài khoản này.',
+    keyboard: { inline_keyboard: [menuRow()] },
+  };
+}
+async function listScreen(env, account, store, auditId) {
+  let res;
+  if (auditId) {
+    res = await env.DB.prepare(
+      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND audit_id = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
+    ).bind(account.id, store, auditId).all();
+  } else {
+    res = await env.DB.prepare(
+      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
+    ).bind(account.id, store).all();
+  }
+  const rows = res.results || [];
+  const label = TG_STORE_LABEL[store] || store;
+  if (!rows.length) {
+    return { text: `${label}\n\nTài khoản này chưa có dữ liệu.`, keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const lines = [`${label} <b>gần nhất</b>`, 'Bấm một mục để xem chi tiết.'];
+  const buttons = [];
+  rows.forEach((row, i) => {
+    const data = parseRecordData(row); const title = recordTitle(row, data); const status = recordStatus(data);
+    lines.push(`${i + 1}. <b>${esc(shortText(title, 80))}</b>${status ? ' — ' + esc(status) : ''}`);
+    buttons.push([btn(`${i + 1}. ${shortText(title, 42)}`, cbData(`v:${TG_STORE_CODE[store]}:${row.id}`))]);
+  });
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
+}
+async function detailScreen(env, account, store, id, chatType, prefix) {
+  const row = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND id = ? AND deleted = 0'
+  ).bind(account.id, store, id).first();
+  if (!row) {
+    return { text: 'Không tìm thấy mục này trong tài khoản đang liên kết.',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const data = parseRecordData(row); const lines = [];
+  if (prefix) lines.push(prefix, '');
+  lines.push(`${TG_STORE_LABEL[store] || store}`);
+  lines.push(`<b>${esc(shortText(recordTitle(row, data), 160))}</b>`);
+  lines.push(`Mã: <code>${esc(row.id)}</code>`);
+  const fields = [
+    ['Trạng thái', ['status', 'trang_thai', 'state', 'tinh_trang']],
+    ['Mức độ', ['risk', 'risk_level', 'muc_do', 'severity', 'priority', 'uu_tien']],
+    ['Đơn vị / phòng ban', ['department', 'phong_ban', 'don_vi', 'unit']],
+    ['Người phụ trách', ['owner', 'nguoi_phu_trach', 'assignee', 'auditor', 'kiem_toan_vien']],
+    ['Ngày bắt đầu', ['start_date', 'ngay_bat_dau', 'from_date']],
+    ['Ngày kết thúc', ['end_date', 'ngay_ket_thuc', 'to_date']],
+    ['Hạn xử lý', ['due_date', 'deadline', 'han_xu_ly', 'han_hoan_thanh']],
+    ['Mô tả', ['description', 'mo_ta', 'detail', 'chi_tiet', 'content', 'noi_dung']],
+    ['Khuyến nghị', ['recommendation', 'khuyen_nghi', 'action', 'bien_phap']],
+    ['File R2', ['r2_key', 'file_key', 'key']],
+  ];
+  for (const [label, keys] of fields) {
+    const v = pickField(data, keys);
+    if (v && v !== recordTitle(row, data)) lines.push(`${label}: ${esc(shortText(v, 500))}`);
+  }
+  if (row.audit_id) lines.push(`Cuộc kiểm toán: <code>${esc(row.audit_id)}</code>`);
+  lines.push(`Cập nhật: ${esc(formatDateTimeVN(row.updated_at || ''))}`);
+  const buttons = [];
+  if (store === 'audits') {
+    const rel = await env.DB.prepare(
+      'SELECT store, COUNT(*) AS c FROM records WHERE account_id = ? AND audit_id = ? AND deleted = 0 GROUP BY store'
+    ).bind(account.id, row.id).all();
+    const counts = {};
+    for (const r of (rel.results || [])) counts[r.store] = r.c;
+    lines.push('', `Liên quan: ⚠️ ${counts.findings || 0} phát hiện · 📁 ${counts.documents || 0} tài liệu · 🧪 ${counts.samples || 0} mẫu`);
+    buttons.push([btn('⚠️ Phát hiện của cuộc này', cbData(`af:${row.id}`))]);
+    buttons.push([btn('⬅ Danh sách kiểm toán', 'audits')]);
+  }
+  if (store === 'findings') {
+    buttons.push([btn('🔓 Mở', cbData(`fs:o:${row.id}`)), btn('🛠 Đang xử lý', cbData(`fs:p:${row.id}`)),
+      btn('✅ Hoàn thành', cbData(`fs:d:${row.id}`))]);
+    buttons.push([btn('⬅ Danh sách phát hiện', 'findings')]);
+  }
+  if (store === 'documents') buttons.push([btn('⬅ Danh sách tài liệu', 'documents')]);
+  if (!chatType || chatType === 'private') buttons.push([{ text: '📱 Mở AuditPro', web_app: { url: appUrl(env) } }]);
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
+}
+async function backupsScreen(env, account, prefix) {
+  const res = await env.DB.prepare(
+    'SELECT id, record_count, note, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 8'
+  ).bind(account.id).all();
+  const rows = res.results || []; const lines = [];
+  if (prefix) lines.push(prefix, '');
+  lines.push('💾 <b>Bản sao lưu của tài khoản</b>');
+  if (!rows.length) lines.push('Chưa có backup nào.');
+  for (const x of rows) {
+    lines.push(`• <code>${esc(x.id)}</code> — ${x.record_count} bản ghi`);
+    lines.push(`  ${esc(formatDateTimeVN(x.created_at))}${x.note ? ' · ' + esc(shortText(x.note, 60)) : ''}`);
+  }
+  return { text: lines.join('\n'),
+    keyboard: { inline_keyboard: [[btn('➕ Tạo backup ngay', 'backup_now')], menuRow()] } };
+}
+async function logsScreen(env, account) {
+  const res = await env.DB.prepare(
+    'SELECT action, detail, created_at FROM sync_log WHERE account_id = ? ORDER BY created_at DESC LIMIT 10'
+  ).bind(account.id).all();
+  const rows = res.results || [];
+  return {
+    text: rows.length ? '🔄 <b>Nhật ký đồng bộ gần nhất</b>\n' + rows.map((x) =>
+      `• <b>${esc(x.action)}</b> ${esc(shortText(x.detail || '', 90))}\n  ${esc(formatDateTimeVN(x.created_at))}`).join('\n')
+      : 'Chưa có nhật ký đồng bộ cho tài khoản này.',
+    keyboard: { inline_keyboard: [[btn('📊 Tổng quan', 'overview')], menuRow()] },
+  };
+}
+async function searchScreen(env, account, keyword) {
+  const kw = String(keyword || '').trim().slice(0, 100);
+  if (kw.length < 2) {
+    return { text: '🔎 Gõ /tim kèm từ khóa, ví dụ:\n<code>/tim thuế</code>\nHoặc nhắn thẳng từ khóa vào đây.',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const like = '%' + kw.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
+  const res = await env.DB.prepare(
+    "SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' AND data LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15"
+  ).bind(account.id, like).all();
+  const rows = res.results || [];
+  if (!rows.length) {
+    return { text: `🔎 Không thấy dữ liệu chứa “${esc(kw)}” trong tài khoản này.`,
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const lines = [`🔎 <b>Kết quả cho “${esc(kw)}”</b>`]; const buttons = [];
+  rows.forEach((row, i) => {
+    const data = parseRecordData(row); const title = recordTitle(row, data);
+    lines.push(`${i + 1}. ${esc(TG_STORE_LABEL[row.store] || row.store)}: <b>${esc(shortText(title, 80))}</b>`);
+    if (TG_STORE_CODE[row.store]) {
+      buttons.push([btn(`${i + 1}. ${shortText(title, 42)}`, cbData(`v:${TG_STORE_CODE[row.store]}:${row.id}`))]);
+    }
+  });
+  buttons.push(menuRow());
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
+}
+async function createRecord(env, account, store, data, auditId) {
+  const now = nowISO();
+  await env.DB.prepare(
+    'INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted) VALUES (?, ?, ?, ?, ?, ?, 0)'
+  ).bind(account.id, store, String(data.id), String(auditId || ''), JSON.stringify(data), now).run();
+  return now;
+}
+async function createFindingScreen(env, account, title, chatType) {
+  const clean = String(title || '').trim().slice(0, 500);
+  if (!clean) {
+    return { text: '⚠️ Gõ /taophathien kèm nội dung, ví dụ:\n<code>/taophathien Thiếu biên bản đối chiếu kho</code>',
+      keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const now = nowISO(); const id = `tgf_${Date.now()}_${randomToken(4)}`;
+  await createRecord(env, account, 'findings', {
+    id, title: clean, name: clean, status: 'Mới', trang_thai: 'Mới',
+    source: 'telegram', created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_create_finding', `${id}: ${clean}`);
+  return detailScreen(env, account, 'findings', id, chatType, '✅ Đã tạo phát hiện từ Telegram.');
+}
+async function createNoteScreen(env, account, text) {
+  const clean = String(text || '').trim().slice(0, 1000);
+  if (!clean) return { text: '📝 Gõ /ghichu kèm nội dung cần lưu.', keyboard: { inline_keyboard: [menuRow()] } };
+  const now = nowISO(); const id = `tgn_${Date.now()}_${randomToken(4)}`;
+  const noteHash = await sha256Hex(`${id}|${now}|${clean}`);
+  await createRecord(env, account, 'logs', {
+    id, time: now, action: 'Ghi chú Telegram', detail: clean, hash: noteHash.slice(0, 16),
+    title: shortText(clean, 120), content: clean, noi_dung: clean,
+    source: 'telegram', created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_create_note', clean);
+  return { text: `✅ Đã lưu ghi chú vào tài khoản @${esc(account.username)}.\n${esc(clean)}`,
+    keyboard: { inline_keyboard: [menuRow()] } };
+}
+async function updateFindingStatus(env, account, id, code, chatType) {
+  const labels = { o: 'Mở', p: 'Đang xử lý', d: 'Hoàn thành' };
+  const label = labels[code];
+  if (!label) return menuScreen(env, chatType, account);
+  const row = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND id = ? AND deleted = 0'
+  ).bind(account.id, 'findings', id).first();
+  if (!row) return detailScreen(env, account, 'findings', id, chatType);
+  const data = parseRecordData(row); const now = nowISO();
+  data.status = label; data.trang_thai = label; data.updated_at = now;
+  await env.DB.prepare('UPDATE records SET data = ?, updated_at = ? WHERE account_id = ? AND store = ? AND id = ?')
+    .bind(JSON.stringify(data), now, account.id, 'findings', id).run();
+  await writeLog(env, account.id, 'telegram_finding_status', `${id}: ${label}`);
+  return detailScreen(env, account, 'findings', id, chatType, `✅ Đã đổi trạng thái: <b>${esc(label)}</b>`);
+}
+async function createSnapshotBackup(env, account, note) {
+  const res = await env.DB.prepare(
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10000'
+  ).bind(account.id).all();
+  const dataObj = {};
+  ALLOWED_STORES.forEach((s) => { dataObj[s] = []; });
+  let recordCount = 0;
+  for (const row of (res.results || [])) {
+    if (!dataObj[row.store]) continue;
+    const data = parseRecordData(row);
+    const obj = { id: row.id, ...data };
+    if (row.audit_id && !obj.audit_id) obj.audit_id = row.audit_id;
+    dataObj[row.store].push(obj); recordCount++;
+  }
+  const serialized = JSON.stringify(dataObj);
+  const checksum = await sha256Hex(serialized);
+  const now = nowISO();
+  const truncated = (res.results || []).length >= 10000;
+  if (truncated) {
+    throw new Error('Dữ liệu vượt giới hạn snapshot Telegram (10.000 bản ghi) — từ chối tạo backup cắt cụt. Hãy sao lưu từ web AuditPro.');
+  }
+  const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
+  const r2Key = `backups/${account.id}/${id}.json`;
+  await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+  await env.DB.prepare(
+    'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(id, account.id, 4, checksum, recordCount, r2Key, String(note || 'Tạo từ Telegram').slice(0, 200), now).run();
+  await writeLog(env, account.id, 'backup_create', `${id}: ${recordCount} bản ghi${truncated ? ' (cắt tại giới hạn 10.000)' : ''}`);
+  return { id, recordCount, truncated, created_at: now, checksum_sha256: checksum };
+}
+async function handleTelegramFile(env, account, msg, chatId) {
+  const doc = msg.document || null;
+  const photos = Array.isArray(msg.photo) ? msg.photo : [];
+  const photo = photos.length ? photos[photos.length - 1] : null;
+  const fileId = doc ? doc.file_id : (photo ? photo.file_id : '');
+  if (!fileId) return false;
+  const fileSize = Number((doc && doc.file_size) || (photo && photo.file_size) || 0);
+  if (fileSize > MAX_UPLOAD_BYTES) {
+    await sendTelegramTo(env, chatId, '❌ File vượt giới hạn 10 MB. Hãy nén nhỏ hoặc tải file dưới 10 MB.');
+    return true;
+  }
+  const info = await tgApi(env, 'getFile', { file_id: fileId });
+  const filePath = info && info.result && info.result.file_path;
+  if (!info.ok || !filePath) {
+    await sendTelegramTo(env, chatId, '❌ Không lấy được file từ Telegram: ' + esc((info && info.description) || 'lỗi không rõ'));
+    return true;
+  }
+  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  const dl = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+  if (!dl.ok) { await sendTelegramTo(env, chatId, `❌ Tải file lỗi HTTP ${dl.status}.`); return true; }
+  const buf = await dl.arrayBuffer();
+  const caption = String(msg.caption || '').trim().slice(0, 500);
+  const rawName = (doc && doc.file_name) || caption || 'bang-chung-telegram.jpg';
+  let safeName = safeFileName(rawName);
+  if (photo && !/\.[a-z0-9]+$/i.test(safeName)) safeName += '.jpg';
+  const contentType = (doc && doc.mime_type) || 'image/jpeg';
+  const tgCheck = verifyUploadBytes(safeName, contentType, new Uint8Array(buf));
+  if (!tgCheck.ok) {
+    await sendTelegramTo(env, chatId, '❌ File bị từ chối: ' + esc(tgCheck.error));
+    return true;
+  }
+  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
+  await env.FILES.put(key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
+  const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
+  await createRecord(env, account, 'documents', {
+    id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
+    source: 'telegram', size: buf.byteLength, created_at: now, updated_at: now,
+  }, '');
+  await writeLog(env, account.id, 'telegram_file_upload', `${key} (${buf.byteLength} bytes)`);
+  await sendTelegramTo(env, chatId,
+    `✅ Đã lưu bằng chứng vào tài khoản @${esc(account.username)}.\nFile: <b>${esc(shortText(rawName, 100))}</b>\nKey: <code>${esc(key)}</code>`,
+    { inline_keyboard: [[btn('📁 Tài liệu', 'documents')], menuRow()] });
+  return true;
+}

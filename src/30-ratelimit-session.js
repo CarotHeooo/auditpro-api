@@ -1,0 +1,90 @@
+const AI_RATE_LIMIT_PER_MIN = 15;
+const AI_RATE_LIMIT_PER_DAY = 120;
+async function checkAiRateLimit(env, accountId, actionName) {
+  try {
+    const accId = String(accountId || '');
+    if (!accId) return { ok: false, retryAfter: 60, msg: 'Thiếu định danh tài khoản để kiểm tra hạn mức AI.' };
+    const nowMs = Date.now();
+    const nowStr = new Date(nowMs).toISOString();
+    const minSince = new Date(nowMs - 60 * 1000).toISOString();
+    const daySince = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    // Atomic reserve-before-call: insert slot only if under BOTH per-minute and per-day limits.
+    const ins = await env.DB.prepare(
+      `INSERT INTO sync_log (account_id, action, detail, created_at)
+       SELECT ?, ?, 'reserved', ?
+       WHERE (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?
+         AND (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?`
+    ).bind(
+      accId, String(actionName || 'ai_chat'), nowStr,
+      accId, minSince, AI_RATE_LIMIT_PER_MIN,
+      accId, daySince, AI_RATE_LIMIT_PER_DAY
+    ).run();
+    const changed = Number((ins && ins.meta && ins.meta.changes) || 0);
+    if (changed > 0) return { ok: true };
+    const rMin = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
+    ).bind(accId, minSince).first();
+    if (Number((rMin && rMin.c) || 0) >= AI_RATE_LIMIT_PER_MIN) {
+      return { ok: false, retryAfter: 60, msg: `Bạn đã gọi AI quá ${AI_RATE_LIMIT_PER_MIN} lần/phút. Vui lòng chờ khoảng 1 phút rồi thử lại.` };
+    }
+    return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
+  } catch (_) {
+    return { ok: false, retryAfter: 30, msg: 'Không kiểm tra được hạn mức AI lúc này. Vui lòng thử lại sau.' };
+  }
+}
+async function createSession(env, accountId) {
+  const token = randomToken(32);
+  const tokenHash = await sha256Hex(token);
+  const now = new Date();
+  const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
+  try {
+    await env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now.toISOString()).run();
+  } catch (_) {}
+  await env.DB.prepare(
+    'INSERT INTO sessions (id, token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).bind(randomId('ses'), tokenHash, accountId, now.toISOString(), expires.toISOString(), now.toISOString()).run();
+  return { token, expires_at: expires.toISOString() };
+}
+async function getSessionAccount(request, env) {
+  const token = bearerToken(request);
+  if (!token || token.length < 20) return null;
+  const tokenHash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    `SELECT s.id AS session_id, s.expires_at AS session_expires_at, a.*
+     FROM sessions s JOIN accounts a ON a.id = s.account_id
+     WHERE s.token_hash = ?`).bind(tokenHash).first();
+  if (!row || row.disabled || String(row.session_expires_at) <= nowISO()) return null;
+  try {
+    const lastSeenMs = row.last_seen_at ? Date.parse(String(row.last_seen_at)) : 0;
+    if (!Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > 15 * 60000) {
+      await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+        .bind(nowISO(), row.session_id).run();
+    }
+  } catch (_) {}
+  return row;
+}
+async function readJson(request, maxBytes) {
+  const limit = Number(maxBytes) || MAX_JSON_BYTES;
+  try {
+    if (!request.body) return null;
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try { await reader.cancel(); } catch (_) {}
+        return { __bodyTooLarge: true, limit };
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+    const text = new TextDecoder().decode(merged);
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (_) { return null; }
+}

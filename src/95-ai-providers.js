@@ -39,7 +39,7 @@ function getCloudAiProviders(env) {
     {
       provider: 'anthropic',
       configured: Boolean(env.ANTHROPIC_API_KEY && String(env.ANTHROPIC_API_KEY).trim()),
-      default_model: String(env.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022').trim(),
+      default_model: String(env.ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001').trim(),
       supports_images: true
     }
   ];
