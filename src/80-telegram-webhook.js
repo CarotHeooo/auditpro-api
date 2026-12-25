@@ -124,7 +124,8 @@ async function handleTelegram(request, env) {
       const screen = await routeTelegramCallback(env, account, String(cq.data || ''), chatType);
       await editTelegramTo(env, chatId, cqMsg.message_id, screen.text, screen.keyboard);
     } catch (err) {
-      await sendTelegramTo(env, chatId, '❌ Lỗi: ' + esc(err && err.message ? err.message : String(err)));
+      console.error('Telegram callback error:', err && err.stack ? err.stack : err);
+      await sendTelegramTo(env, chatId, '❌ Không thể xử lý thao tác lúc này. Vui lòng thử lại sau (mã: TG_CALLBACK_ERR).');
     }
     return new Response('OK');
   }
@@ -275,7 +276,8 @@ async function handleTelegram(request, env) {
     else screen = menuScreen(env, chatType, account);
     await sendTelegramTo(env, chatId, screen.text, screen.keyboard);
   } catch (err) {
-    await sendTelegramTo(env, chatId, '❌ Lỗi: ' + esc(err && err.message ? err.message : String(err)));
+    console.error('Telegram webhook error:', err && err.stack ? err.stack : err);
+    await sendTelegramTo(env, chatId, '❌ Lỗi hệ thống tạm thời. Vui lòng thử lại sau (mã: TG_INTERNAL_ERR).');
   }
   return new Response('OK');
 }

@@ -2,7 +2,7 @@
 function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
   const allowed = (env.ALLOWED_ORIGIN || 'https://carotheooo.github.io').trim().replace(/\/+$/, '');
-  const isLocal = origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:');
+  const isLocal = env && env.ALLOW_LOCALHOST === '1' && (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:'));
   const allowOrigin = (origin === allowed || isLocal) ? origin : allowed;
   return {
     'Access-Control-Allow-Origin': allowOrigin,

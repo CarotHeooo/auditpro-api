@@ -1,6 +1,6 @@
 
 
-// ---------- Cloud AI Proxy (v2.4.9 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
+// ---------- Cloud AI Proxy (v2.4.14 — Secrets stay on Cloudflare; OCR chi fallback provider co vision) ----------
 function getCloudAiProviders(env) {
   return [
     {
@@ -48,7 +48,11 @@ function getCloudAiProviders(env) {
 async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature }) {
   const ctrl = new AbortController();
   const tid = setTimeout(() => ctrl.abort(), 35000);
-  const imgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
+  const rawImgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
+  const imgs = rawImgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
+  if (rawImgs.length > 0 && imgs.length < rawImgs.length) {
+    throw new Error('Ảnh đính kèm không hợp lệ hoặc sai định dạng (chỉ nhận data:image/(png|jpeg|webp|gif);base64,...) — từ chối chạy kiểu text-only.');
+  }
   try {
     if (provider === 'gemini') {
       const key = String(env.GEMINI_API_KEY || '').trim();
@@ -113,11 +117,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     };
     const cfg = map[provider];
     if (!cfg || !cfg.key) throw new Error(`Provider "${provider}" chưa được cấu hình secret trên Cloudflare.`);
-    const requestedImgCount = Array.isArray(imagesBase64) ? imagesBase64.length : 0;
-    const safeImgs = imgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url));
-    if (requestedImgCount > 0 && safeImgs.length < requestedImgCount) {
-      throw new Error('Ảnh đính kèm không hợp lệ hoặc dùng URL ngoài không được phép (chỉ nhận data:image/* base64) — từ chối chạy kiểu text-only.');
-    }
+    const safeImgs = imgs;
     const userContent = safeImgs.length
       ? [{ type: 'text', text: userText }, ...safeImgs.map((url) => ({ type: 'image_url', image_url: { url } }))]
       : userText;

@@ -3,22 +3,43 @@ const ALLOWED_UPLOAD_EXTS = new Set([
   '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif',
   '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'
 ]);
-const ALLOWED_UPLOAD_MIMES = new Set([
-  'application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-excel', 'text/csv', 'application/csv',
-  'application/xml', 'text/xml',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/msword', 'application/json',
-  'text/plain', 'application/octet-stream'
-]);
+const ALLOWED_EXT_MIMES = {
+  '.pdf': new Set(['application/pdf']),
+  '.png': new Set(['image/png']),
+  '.jpg': new Set(['image/jpeg']),
+  '.jpeg': new Set(['image/jpeg']),
+  '.webp': new Set(['image/webp']),
+  '.gif': new Set(['image/gif']),
+  '.xlsx': new Set(['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']),
+  '.xls': new Set(['application/vnd.ms-excel']),
+  '.csv': new Set(['text/csv', 'application/csv', 'text/plain']),
+  '.xml': new Set(['application/xml', 'text/xml', 'text/plain']),
+  '.docx': new Set(['application/vnd.openxmlformats-officedocument.wordprocessingml.document']),
+  '.doc': new Set(['application/msword']),
+  '.txt': new Set(['text/plain']),
+  '.json': new Set(['application/json', 'text/plain']),
+};
 function verifyUploadBytes(name, contentType, bin) {
   const lower = String(name || '').toLowerCase();
   const dot = lower.lastIndexOf('.');
   const ext = dot >= 0 ? lower.slice(dot) : '';
   if (!ALLOWED_UPLOAD_EXTS.has(ext)) return { ok: false, error: 'Đuôi file không được phép: ' + (ext || '(không có)') };
-  const ct = String(contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
-  if (!ALLOWED_UPLOAD_MIMES.has(ct)) return { ok: false, error: 'MIME type không được phép: ' + ct };
+  const CANONICAL_EXT_MIME = {
+    '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp', '.gif': 'image/gif',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.xls': 'application/vnd.ms-excel', '.csv': 'text/csv', '.xml': 'application/xml',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.doc': 'application/msword', '.txt': 'text/plain', '.json': 'application/json',
+  };
+  let ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  const validMimes = ALLOWED_EXT_MIMES[ext];
+  if (!ct || ct === 'application/octet-stream') {
+    // iPhone Safari / Telegram đôi khi gửi MIME rỗng hoặc octet-stream -> suy từ đuôi file + magic bytes.
+    ct = CANONICAL_EXT_MIME[ext] || '';
+  } else if (!validMimes || !validMimes.has(ct)) {
+    return { ok: false, error: `MIME type "${ct}" không khớp với đuôi file ${ext}.` };
+  }
   if (!bin || bin.length === 0) return { ok: false, error: 'File rỗng.' };
   if (bin.length > MAX_UPLOAD_BYTES) return { ok: false, error: 'File vượt giới hạn 10 MB.' };
   const head = Array.from(bin.slice(0, 12));

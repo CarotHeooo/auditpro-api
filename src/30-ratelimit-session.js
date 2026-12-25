@@ -8,19 +8,21 @@ async function checkAiRateLimit(env, accountId, actionName) {
     const nowStr = new Date(nowMs).toISOString();
     const minSince = new Date(nowMs - 60 * 1000).toISOString();
     const daySince = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const slotDetail = 'reserved:' + randomId('rl');
+    const act = String(actionName || 'ai_chat');
     // Atomic reserve-before-call: insert slot only if under BOTH per-minute and per-day limits.
     const ins = await env.DB.prepare(
       `INSERT INTO sync_log (account_id, action, detail, created_at)
-       SELECT ?, ?, 'reserved', ?
+       SELECT ?, ?, ?, ?
        WHERE (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?
          AND (SELECT COUNT(*) FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?) < ?`
     ).bind(
-      accId, String(actionName || 'ai_chat'), nowStr,
+      accId, act, slotDetail, nowStr,
       accId, minSince, AI_RATE_LIMIT_PER_MIN,
       accId, daySince, AI_RATE_LIMIT_PER_DAY
     ).run();
     const changed = Number((ins && ins.meta && ins.meta.changes) || 0);
-    if (changed > 0) return { ok: true };
+    if (changed > 0) return { ok: true, slotDetail, action: act };
     const rMin = await env.DB.prepare(
       "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
     ).bind(accId, minSince).first();
@@ -31,6 +33,13 @@ async function checkAiRateLimit(env, accountId, actionName) {
   } catch (_) {
     return { ok: false, retryAfter: 30, msg: 'Không kiểm tra được hạn mức AI lúc này. Vui lòng thử lại sau.' };
   }
+}
+async function releaseAiRateLimitSlot(env, accountId, actionName, slotDetail) {
+  if (!accountId || !slotDetail) return;
+  try {
+    await env.DB.prepare('DELETE FROM sync_log WHERE account_id = ? AND action = ? AND detail = ?')
+      .bind(String(accountId), String(actionName || 'ai_chat'), String(slotDetail)).run();
+  } catch (_) {}
 }
 async function createSession(env, accountId) {
   const token = randomToken(32);

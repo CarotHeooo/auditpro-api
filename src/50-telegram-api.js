@@ -1,14 +1,19 @@
 async function tgApi(env, method, payload) {
   const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!token) return { ok: false, description: 'Thiếu TELEGRAM_BOT_TOKEN' };
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 10000);
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
     });
     return await res.json().catch(() => ({ ok: res.ok }));
   } catch (err) {
+    if (err && err.name === 'AbortError') return { ok: false, description: 'Quá thời gian chờ Telegram API (10s).' };
     return { ok: false, description: err && err.message ? err.message : String(err) };
+  } finally {
+    clearTimeout(tid);
   }
 }
 async function sendTelegramTo(env, chatId, text, replyMarkup) {
