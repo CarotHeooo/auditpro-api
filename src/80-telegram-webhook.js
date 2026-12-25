@@ -153,10 +153,7 @@ async function handleTelegram(request, env) {
       const fails = await env.DB.prepare(
         'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
       ).bind(attemptKey, sinceIso).first();
-      const globalFails = await env.DB.prepare(
-        "SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key LIKE 'tglink:%' AND success = 0 AND attempted_at > ?"
-      ).bind(sinceIso).first();
-      if ((fails && Number(fails.c) >= 5) || (globalFails && Number(globalFails.c) >= 20)) {
+      if (fails && Number(fails.c) >= 5) {
         await sendTelegramTo(env, chatId, '⏳ Quá nhiều lần nhập sai mã liên kết trong 15 phút. Vui lòng thử lại sau.');
         return new Response('OK');
       }

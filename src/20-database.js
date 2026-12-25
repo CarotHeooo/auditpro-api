@@ -7,7 +7,7 @@ async function tableColumns(env, table) {
   return (res.results || []).map((r) => r.name);
 }
 async function ensureSchema(env) {
-  if (schemaReady) return;
+  if (env && env.DB && _schemaReadyDbs.has(env.DB)) return;
       await env.DB.batch([
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
@@ -78,7 +78,7 @@ async function ensureSchema(env) {
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
   await pruneOldOperationalLogs(env);
-  schemaReady = true;
+  if (env && env.DB) _schemaReadyDbs.add(env.DB);
 }
 async function pruneOldOperationalLogs(env) {
   try {

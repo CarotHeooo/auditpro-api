@@ -254,7 +254,8 @@ export default {
           const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, cursor });
           for (const obj of (listed.objects || [])) {
             const k = String(obj.key || '');
-            const isAcctBackup = /\/accounting[_-]/i.test(k) || k.includes('accounting-pro/');
+            const baseName = k.split('/').pop() || '';
+            const isAcctBackup = /(?:^|[_-])accounting(?:[_-]|$)/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
             deletedFiles++;
