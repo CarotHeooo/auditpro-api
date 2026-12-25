@@ -1,2 +1,2 @@
 { "name": "auditpro-api", "private": true, "type": "module",
-  "scripts": { "build": "node scripts/build.mjs", "test": "node scripts/build.mjs --check && node --experimental-sqlite --test test/api.test.mjs" } }
+  "scripts": { "build": "node script/build.mjs", "test": "node script/build.mjs --check && node --experimental-sqlite --test test/api.test.mjs" } }
