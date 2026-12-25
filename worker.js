@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.17 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.18 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.17';
+const VERSION = '2.4.18';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -932,7 +932,35 @@ async function loadAccountingSnapshot(env, account) {
     if (Math.abs(dSum - cSum) > 1) unbalancedCount += 1;
   });
 
-  const openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit !== undefined ? st.openingVatCredit : (st.taxPolicy && st.taxPolicy.openingVatCredit)) || 0));
+  // Cùng quy tắc kết chuyển với web (computeVatCarryForward).
+  let openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit) || 0));
+  if (pStart) {
+    const quarterly = pEnd && (Date.parse(pEnd) - Date.parse(pStart)) > 45 * 86400000;
+    const seen = new Set();
+    const buckets = new Map();
+    vouchers.forEach((v) => {
+      if (v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
+      if (!isIsoDateTg(v.docDate) || v.docDate >= pStart) return;
+      const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
+      const amt = Number(v.amount);
+      if (!Number.isFinite(r) || r < 0 || r > 100 || !Number.isFinite(amt) || amt <= 0) return;
+      const has = (x) => x !== undefined && x !== null && x !== '' && Number.isFinite(Number(x)) && Number(x) >= 0;
+      const vat = has(v.vatAmount) ? Math.round(Number(v.vatAmount))
+        : has(v.amountExVat) ? Math.round(Number(v.amountExVat) * r / 100)
+          : (v.vatIncluded === false || v.amountIncludesVat === false) ? Math.round(amt * r / 100) : Math.round(amt * r / (100 + r));
+      const codeRaw = String(v.code || v.docNo || '').trim().toLowerCase().replace(/\s+/g, '');
+      const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
+      const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
+      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const key = code ? [v.type, party, serial, code, v.docDate.slice(0, 4)].join('|') : '';
+      if (key && seen.has(key)) return;
+      if (key) seen.add(key);
+      const m = Number(v.docDate.slice(5, 7));
+      const bk = v.docDate.slice(0, 4) + '-' + String(quarterly ? Math.ceil(m / 3) : m).padStart(2, '0');
+      buckets.set(bk, (buckets.get(bk) || 0) + (v.type === 'Hóa đơn đầu vào' ? vat : -vat));
+    });
+    Array.from(buckets.keys()).sort().forEach((k) => { openingVatCredit = Math.max(0, openingVatCredit + buckets.get(k)); });
+  }
   const vatBalance = vatOut - vatIn - openingVatCredit;
   return {
     wsName, regime, periodLabel,
@@ -1957,7 +1985,7 @@ export default {
           for (const obj of (listed.objects || [])) {
             const k = String(obj.key || '');
             const baseName = k.split('/').pop() || '';
-            const isAcctBackup = /(?:^|[_-])accounting(?:[_-]|$)/i.test(baseName) || k.includes('accounting-pro/');
+            const isAcctBackup = /^\d+_[0-9a-f]+_accounting_[\w-]+\.json$/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
             deletedFiles++;
