@@ -87,11 +87,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.16', async () => {
+test('health trả phiên bản 2.4.17', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.16');
+  assert.equal(r.data.version, '2.4.17');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -130,6 +130,12 @@ test('cách ly dữ liệu và file giữa 2 tài khoản', async () => {
   });
   assert.equal(loginU2.status, 200);
   const u2Token = loginU2.data.token;
+  // Đổi mật khẩu tạm bắt buộc trước khi gọi API dữ liệu (tránh 403 MUST_CHANGE_PASSWORD)
+  const chgU2 = await h.call('POST', '/api/auth/change-password', {
+    token: u2Token,
+    body: { current_password: 'user2-pass-123', new_password: 'user2-new-pass-456' },
+  });
+  assert.equal(chgU2.status, 200, JSON.stringify(chgU2));
 
   await h.call('POST', '/api/sync/push', {
     token: admin.token,
