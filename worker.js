@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.16 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.17 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.16';
+const VERSION = '2.4.17';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -17,7 +17,7 @@ const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const SESSION_DAYS = 14;
 const PBKDF2_ITERATIONS = 100000; // Cloudflare Workers cap PBKDF2 at 100000 iterations
-let schemaReady = false;
+const _schemaReadyDbs = new WeakSet();
 
 
 function corsHeaders(request, env) {
@@ -130,7 +130,7 @@ async function tableColumns(env, table) {
   return (res.results || []).map((r) => r.name);
 }
 async function ensureSchema(env) {
-  if (schemaReady) return;
+  if (env && env.DB && _schemaReadyDbs.has(env.DB)) return;
       await env.DB.batch([
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
@@ -201,7 +201,7 @@ async function ensureSchema(env) {
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
   await pruneOldOperationalLogs(env);
-  schemaReady = true;
+  if (env && env.DB) _schemaReadyDbs.add(env.DB);
 }
 async function pruneOldOperationalLogs(env) {
   try {
@@ -829,9 +829,28 @@ async function loadAccountingSnapshot(env, account) {
 
   const inPeriod = (d) => (!pStart || !pEnd || !isIsoDateTg(d) || (d >= pStart && d <= pEnd));
   const seenInv = new Set();
+  const isAmbiguousTmCkTg = (m) => {
+    const s = String(m || '').trim().toLowerCase();
+    return /tm\s*\/\s*ck|tm\s*hoặc\s*ck|tien\s*mat\s*\/\s*chuyen\s*khoan|tiền\s*mặt\s*\/\s*chuyển\s*khoản/.test(s);
+  };
+  const isBankMethodTg = (m) => {
+    const s = String(m || '').trim().toLowerCase();
+    if (isAmbiguousTmCkTg(s)) return false;
+    const isNeg = /chưa\s*(chuyển khoản|chuyen khoan|ck|thanh toán)|chua\s*(chuyen khoan|ck|thanh toan)/.test(s);
+    return !isNeg && (s === '112' || s.includes('chuyển khoản') || s.includes('chuyen khoan') || s.includes('ngân hàng') || s.includes('bank') || /^ck\b|\bck$/.test(s));
+  };
+  const isCashMethodTg = (m) => {
+    const s = String(m || '').trim().toLowerCase();
+    return !s || isAmbiguousTmCkTg(s) || s === '111' || s === 'tm' || s.includes('tiền mặt') || s.includes('tien mat') || s === 'cash';
+  };
+  const normSellerDayTg = (v) => {
+    const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+    return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
+  };
   let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0;
   const cashRiskItems = [];
   const dupItems = [];
+  const validInputsForAgg = [];
   vouchers.forEach((v) => {
     const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
     const amt = Number(v.amount);
@@ -850,32 +869,45 @@ async function loadAccountingSnapshot(env, account) {
         : (v.vatIncluded === false || v.amountIncludesVat === false)
           ? Math.round((amt * r) / 100)
           : Math.round((amt * r) / (100 + r));
-    const code = String(v.code || v.docNo || '').trim();
-    const serial = String(v.series || v.docSerial || '').trim().toLowerCase();
-    const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const invKey = code ? (v.type + '|' + party.replace(/[\s.]/g, '') + '|' + serial + '|' + code.toLowerCase() + '|' + String(v.docDate || '').slice(0, 4)) : '';
+    const codeRaw = String(v.code || v.docNo || '').trim().toLowerCase().replace(/\s+/g, '');
+    const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
+    const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
+    const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+    const invKey = code ? (v.type + '|' + party + '|' + serial + '|' + code + '|' + String(v.docDate || '').slice(0, 4)) : '';
     if (invKey && seenInv.has(invKey)) {
       dupCount += 1;
       dupVat += vatAmt;
-      if (dupItems.length < 5) dupItems.push(`${code || v.id} (${fmtVndTg(amt)})`);
+      if (dupItems.length < 5) dupItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)})`);
       return;
     }
     if (invKey) seenInv.add(invKey);
     if (v.type === 'Hóa đơn đầu vào') {
       vatIn += vatAmt;
-      if (amt >= 5000000 && r > 0) {
-        const pay = String(v.paymentMethod || v.payMethod || v.paymentType || '').trim().toLowerCase();
-        const isNegatedBank = /chưa\s*(chuyển khoản|chuyen khoan|ck|thanh toán)/i.test(pay) || /chua\s*(chuyen khoan|ck|thanh toan)/i.test(pay);
-        const isBank = !isNegatedBank && (pay === '112' || pay.includes('chuyển khoản') || pay.includes('chuyen khoan') || pay.includes('ngân hàng') || pay.includes('bank') || /\bck\b/.test(pay));
-        const isCash = !pay || pay === '111' || pay.includes('tiền mặt') || pay.includes('tien mat') || pay === 'cash';
-        if (!isBank && isCash) {
-          cashRiskCount += 1;
-          vatAtRisk += vatAmt;
-          if (cashRiskItems.length < 5) cashRiskItems.push(`${code || v.id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)})`);
-        }
-      }
+      validInputsForAgg.push({ v, amt, r, vatAmt });
     } else {
       vatOut += vatAmt;
+    }
+  });
+  // Gộp hóa đơn đầu vào cùng người bán + cùng ngày theo đúng quy tắc web (NĐ 181/2025)
+  const dayCashTotals = new Map();
+  validInputsForAgg.forEach(({ v, amt }) => {
+    const pay = v.paymentMethod || v.payMethod || v.paymentType || '';
+    if (!isBankMethodTg(pay) && isCashMethodTg(pay)) {
+      const dk = normSellerDayTg(v);
+      if (dk) dayCashTotals.set(dk, (dayCashTotals.get(dk) || 0) + amt);
+    }
+  });
+  validInputsForAgg.forEach(({ v, amt, r, vatAmt }) => {
+    const dk = normSellerDayTg(v);
+    const dayTotal = dk ? (dayCashTotals.get(dk) || 0) : amt;
+    if ((amt >= 5000000 || dayTotal >= 5000000) && r > 0) {
+      const pay = v.paymentMethod || v.payMethod || v.paymentType || '';
+      if (!isBankMethodTg(pay) && isCashMethodTg(pay)) {
+        cashRiskCount += 1;
+        vatAtRisk += vatAmt;
+        const aggNote = (amt < 5000000 && dayTotal >= 5000000) ? `, gộp ngày ${fmtVndTg(dayTotal)}` : '';
+        if (cashRiskItems.length < 5) cashRiskItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)}${aggNote})`);
+      }
     }
   });
 
@@ -900,7 +932,8 @@ async function loadAccountingSnapshot(env, account) {
     if (Math.abs(dSum - cSum) > 1) unbalancedCount += 1;
   });
 
-  const vatBalance = vatOut - vatIn;
+  const openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit !== undefined ? st.openingVatCredit : (st.taxPolicy && st.taxPolicy.openingVatCredit)) || 0));
+  const vatBalance = vatOut - vatIn - openingVatCredit;
   return {
     wsName, regime, periodLabel,
     updatedAt: String(row.updated_at || parsed.updated_at || ''),
@@ -1005,14 +1038,14 @@ async function aiScreen(env, account, question) {
     return { text: '🤖 Gõ /ai kèm câu hỏi, ví dụ:\n<code>/ai Hóa đơn đầu vào 6 triệu trả tiền mặt có được khấu trừ GTGT không?</code>',
       keyboard: { inline_keyboard: [menuRow()] } };
   }
-  const rl = await checkAiRateLimit(env, account.id, 'telegram_ai');
-  if (!rl.ok) {
-    return { text: '⏳ ' + esc(rl.msg), keyboard: { inline_keyboard: [menuRow()] } };
-  }
   const providers = getCloudAiProviders(env).filter((p) => p.configured);
   if (!providers.length) {
     return { text: '❌ Chưa gắn API Key AI nào trong Cloudflare Worker Secrets (GEMINI_API_KEY, GROQ_API_KEY hoặc KILO_API_KEY).',
       keyboard: { inline_keyboard: [menuRow()] } };
+  }
+  const rl = await checkAiRateLimit(env, account.id, 'telegram_ai');
+  if (!rl.ok) {
+    return { text: '⏳ ' + esc(rl.msg), keyboard: { inline_keyboard: [menuRow()] } };
   }
   let ctxLines = [];
   try {
@@ -1056,7 +1089,9 @@ async function aiScreen(env, account, question) {
         keyboard: { inline_keyboard: [[btn('🤖 Hỏi tiếp: gõ /ai ...', 'ai_help')], menuRow()] } };
     } catch (err) { lastErr = err; }
   }
-  return { text: '❌ AI không phản hồi: ' + esc(lastErr && lastErr.message ? lastErr.message : String(lastErr || 'lỗi không rõ')),
+  await releaseAiRateLimitSlot(env, account.id, rl.action || 'telegram_ai', rl.slotDetail);
+  console.error('Telegram /ai all providers failed:', lastErr && lastErr.stack ? lastErr.stack : lastErr);
+  return { text: '❌ AI tạm thời không phản hồi (đã hoàn lượt hạn mức). Vui lòng thử lại sau.',
     keyboard: { inline_keyboard: [menuRow()] } };
 }
 
@@ -1215,10 +1250,7 @@ async function handleTelegram(request, env) {
       const fails = await env.DB.prepare(
         'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
       ).bind(attemptKey, sinceIso).first();
-      const globalFails = await env.DB.prepare(
-        "SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key LIKE 'tglink:%' AND success = 0 AND attempted_at > ?"
-      ).bind(sinceIso).first();
-      if ((fails && Number(fails.c) >= 5) || (globalFails && Number(globalFails.c) >= 20)) {
+      if (fails && Number(fails.c) >= 5) {
         await sendTelegramTo(env, chatId, '⏳ Quá nhiều lần nhập sai mã liên kết trong 15 phút. Vui lòng thử lại sau.');
         return new Response('OK');
       }
@@ -1924,7 +1956,8 @@ export default {
           const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, cursor });
           for (const obj of (listed.objects || [])) {
             const k = String(obj.key || '');
-            const isAcctBackup = /\/accounting[_-]/i.test(k) || k.includes('accounting-pro/');
+            const baseName = k.split('/').pop() || '';
+            const isAcctBackup = /(?:^|[_-])accounting(?:[_-]|$)/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
             deletedFiles++;
