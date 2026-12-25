@@ -535,7 +535,8 @@ export default {
             }, 200, request, env);
           } catch (err) {
             lastErr = err;
-            tried.push({ provider: c.provider, ok: false, error: err && err.message ? err.message : String(err) });
+            console.error(`AI provider ${c.provider} error:`, err && err.stack ? err.stack : err);
+            tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
           }
         }
         await releaseAiRateLimitSlot(env, account.id, rl.action || 'ai_chat', rl.slotDetail);

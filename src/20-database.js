@@ -77,8 +77,20 @@ async function ensureSchema(env) {
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_telegram_links_account ON telegram_links(account_id)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
+  await pruneOldOperationalLogs(env);
   schemaReady = true;
 }
+async function pruneOldOperationalLogs(env) {
+  try {
+    const loginCutoff = new Date(Date.now() - 7 * 86400000).toISOString();
+    const logCutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM login_attempts WHERE attempted_at < ?').bind(loginCutoff),
+      env.DB.prepare('DELETE FROM sync_log WHERE created_at < ?').bind(logCutoff),
+    ]);
+  } catch (_) {}
+}
+
 async function writeLog(env, accountId, action, detail) {
   try {
     await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
