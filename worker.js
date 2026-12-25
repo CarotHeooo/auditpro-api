@@ -6,7 +6,7 @@
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.18';
+const VERSION = '2.4.19';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -847,7 +847,8 @@ async function loadAccountingSnapshot(env, account) {
     const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
     return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
   };
-  let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0;
+  let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0, pendingPayCount = 0, pendingPayVat = 0;
+  const pendingPayItems = [];
   const cashRiskItems = [];
   const dupItems = [];
   const validInputsForAgg = [];
@@ -882,8 +883,23 @@ async function loadAccountingSnapshot(env, account) {
     }
     if (invKey) seenInv.add(invKey);
     if (v.type === 'Hóa đơn đầu vào') {
-      vatIn += vatAmt;
-      validInputsForAgg.push({ v, amt, r, vatAmt });
+      const pmTg = String(v.paymentMethod || v.payMethod || '').trim();
+      if (amt >= 5000000 && !isBankMethodTg(pmTg)) {
+        // L02 (NĐ 181/2025): HĐ mua vào >= 5tr tiền mặt hoặc chưa rõ cách thanh toán không tự cộng vào vatIn được khấu trừ
+        if (isCashMethodTg(pmTg) && pmTg) {
+          cashRiskCount += 1;
+          vatAtRisk += vatAmt;
+          if (cashRiskItems.length < 5) cashRiskItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)} - tiền mặt)`);
+        } else {
+          pendingPayCount += 1;
+          pendingPayVat += vatAmt;
+          if (pendingPayItems.length < 5) pendingPayItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)} - chờ xác nhận TT)`);
+        }
+        validInputsForAgg.push({ v, amt, r, vatAmt, excluded: true });
+      } else {
+        vatIn += vatAmt;
+        validInputsForAgg.push({ v, amt, r, vatAmt, excluded: false });
+      }
     } else {
       vatOut += vatAmt;
     }
