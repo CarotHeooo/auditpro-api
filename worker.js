@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.15 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.16 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.15';
+const VERSION = '2.4.16';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -200,8 +200,20 @@ async function ensureSchema(env) {
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_telegram_links_account ON telegram_links(account_id)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_key_time ON login_attempts(attempt_key, attempted_at)'),
       ]);
+  await pruneOldOperationalLogs(env);
   schemaReady = true;
 }
+async function pruneOldOperationalLogs(env) {
+  try {
+    const loginCutoff = new Date(Date.now() - 7 * 86400000).toISOString();
+    const logCutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM login_attempts WHERE attempted_at < ?').bind(loginCutoff),
+      env.DB.prepare('DELETE FROM sync_log WHERE created_at < ?').bind(logCutoff),
+    ]);
+  } catch (_) {}
+}
+
 async function writeLog(env, accountId, action, detail) {
   try {
     await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
@@ -1376,11 +1388,15 @@ async function handleLogin(request, env) {
   const password = String(body.password || '');
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const attemptKey = await sha256Hex(`${username}|${ip}`);
+  const userKey = await sha256Hex(`user|${username}`);
   const since = new Date(Date.now() - 15 * 60000).toISOString();
   const fails = await env.DB.prepare(
     'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
   ).bind(attemptKey, since).first();
-  if (fails && Number(fails.c) >= 10) {
+  const userFails = validUsername(username) ? await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+  ).bind(userKey, since).first() : null;
+  if ((fails && Number(fails.c) >= 10) || (userFails && Number(userFails.c) >= 20)) {
     return jsonResp({ error: 'Đăng nhập sai quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
   }
   const account = validUsername(username)
@@ -1390,10 +1406,24 @@ async function handleLogin(request, env) {
   const ok = account
     ? await verifyPassword(password, account)
     : (await hashPassword(password || 'dummy', DUMMY_SALT_B64, PBKDF2_ITERATIONS), false);
-  await env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, ?)')
-    .bind(attemptKey, nowISO(), ok ? 1 : 0).run();
-  if (!ok) return jsonResp({ error: 'Sai tên đăng nhập hoặc mật khẩu.' }, 401, request, env);
+  const attemptAt = nowISO();
+  if (!ok) {
+    const logStmts = [
+      env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)').bind(attemptKey, attemptAt),
+    ];
+    if (validUsername(username)) {
+      logStmts.push(env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)').bind(userKey, attemptAt));
+    }
+    await env.DB.batch(logStmts);
+    return jsonResp({ error: 'Sai tên đăng nhập hoặc mật khẩu.' }, 401, request, env);
+  }
   if (account.disabled) return jsonResp({ error: 'Tài khoản đã bị khóa. Liên hệ admin.' }, 403, request, env);
+  // Đăng nhập thành công: xóa các lần sai trước đó của tài khoản/IP này.
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM login_attempts WHERE attempt_key = ? AND success = 0').bind(attemptKey),
+    env.DB.prepare('DELETE FROM login_attempts WHERE attempt_key = ? AND success = 0').bind(userKey),
+    env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 1)').bind(attemptKey, attemptAt),
+  ]);
   const now = nowISO();
   await env.DB.prepare('UPDATE accounts SET last_login_at = ?, updated_at = ? WHERE id = ?')
     .bind(now, now, account.id).run();
@@ -1462,20 +1492,28 @@ async function handleAdminUsers(request, env, account, path) {
     const displayName = body.display_name === undefined
       ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
     const disabled = body.disabled === undefined ? Boolean(target.disabled) : Boolean(body.disabled);
+    const role = body.role === undefined ? target.role : String(body.role || '').trim().toLowerCase();
+    if (role !== 'admin' && role !== 'user') {
+      return jsonResp({ error: 'Vai trò không hợp lệ (chỉ chấp nhận "user" hoặc "admin").' }, 400, request, env);
+    }
     if (target.id === account.id && disabled) {
       return jsonResp({ error: 'Không tự khóa tài khoản admin đang đăng nhập.' }, 400, request, env);
     }
-    if (disabled && target.role === 'admin' && !target.disabled) {
+    if (target.id === account.id && role !== 'admin') {
+      return jsonResp({ error: 'Không tự hạ quyền tài khoản admin đang đăng nhập.' }, 400, request, env);
+    }
+    const losingActiveAdmin = target.role === 'admin' && !target.disabled && (disabled || role !== 'admin');
+    if (losingActiveAdmin) {
       const admCnt = await env.DB.prepare(
         "SELECT COUNT(*) AS c FROM accounts WHERE role = 'admin' AND disabled = 0"
       ).first();
       if (!admCnt || Number(admCnt.c) <= 1) {
-        return jsonResp({ error: 'Không thể khóa tài khoản admin hoạt động cuối cùng.' }, 400, request, env);
+        return jsonResp({ error: 'Không thể khóa hoặc hạ quyền tài khoản admin hoạt động cuối cùng.' }, 400, request, env);
       }
     }
     const now = nowISO();
-    const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, disabled = ?, updated_at = ? WHERE id = ?')
-      .bind(displayName || target.username, disabled ? 1 : 0, now, targetId)];
+    const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, role = ?, disabled = ?, updated_at = ? WHERE id = ?')
+      .bind(displayName || target.username, role, disabled ? 1 : 0, now, targetId)];
     if (disabled) {
       stmts.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId));
       stmts.push(env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(targetId));
@@ -2167,7 +2205,8 @@ export default {
             }, 200, request, env);
           } catch (err) {
             lastErr = err;
-            tried.push({ provider: c.provider, ok: false, error: err && err.message ? err.message : String(err) });
+            console.error(`AI provider ${c.provider} error:`, err && err.stack ? err.stack : err);
+            tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
           }
         }
         await releaseAiRateLimitSlot(env, account.id, rl.action || 'ai_chat', rl.slotDetail);
