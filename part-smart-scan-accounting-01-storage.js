@@ -14,9 +14,15 @@
     };
   }
 
+  let scanSnapshot;
+  function scanIsCurrent(){
+    try{return scanSnapshot===(global.localStorage.getItem(STORAGE_KEY)??null);}
+    catch(_){return false;}
+  }
   function loadStore() {
+    scanSnapshot=undefined;
     let raw = null;
-    try { raw = global.localStorage && global.localStorage.getItem(STORAGE_KEY); } catch (e) {}
+    try { raw = global.localStorage.getItem(STORAGE_KEY); scanSnapshot=raw??null; } catch (e) {}
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
@@ -149,7 +155,11 @@
             db.createObjectStore(BLOB_STORE, { keyPath: 'key' });
           }
         };
-        req.onsuccess = function (ev) { resolve(ev.target.result); };
+        req.onsuccess = function (ev) {
+          const db=ev.target.result;
+          db.onversionchange=()=>{db.close();blobDbPromise=null;};
+          resolve(db);
+        };
         req.onerror = function () { resolve(null); };
       } catch (e) {
         resolve(null);
@@ -171,7 +181,7 @@
           processedDataUrl: page.processedDataUrl || ''
         });
         tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
+        tx.onabort = tx.onerror = () => resolve(false);
       } catch (e) {
         resolve(false);
       }
@@ -187,7 +197,7 @@
         const tx = db.transaction(BLOB_STORE, 'readonly');
         const req = tx.objectStore(BLOB_STORE).get(pageId);
         req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
+        tx.onabort = req.onerror = () => resolve(null);
       } catch (e) {
         resolve(null);
       }
@@ -266,9 +276,15 @@
     try {
       if (!global.localStorage) return false;
       store.updated_at=new Date().toISOString();
-      global.localStorage.setItem(STORAGE_KEY, JSON.stringify(stripHeavyBlobsForLocalStorage(store)));
+      const payload=JSON.stringify(stripHeavyBlobsForLocalStorage(store));
+      if(!scanIsCurrent()||store.recoveryNotice){
+        statusMessage='Chưa lưu Smart Scan. Tải lại dữ liệu và kiểm tra bản sao lưu.';
+        return false;
+      }
+      global.localStorage.setItem(STORAGE_KEY,payload);
+      scanSnapshot=payload;
       // L11: Cập nhật mốc thời gian mỗi lần lưu để Cloud sync không ghi đè bản mới bằng bản cũ
-      try { global.localStorage.setItem('auditpro_smart_scan_updated_at', new Date().toISOString()); } catch (_) {}
+      try { global.localStorage.setItem('auditpro_smart_scan_updated_at',store.updated_at); } catch (_) {}
       return true;
     } catch (e) {
       statusMessage = 'Cảnh báo: bộ nhớ cục bộ gần đầy, hãy xuất sao lưu JSON hoặc xóa bản tạm.';

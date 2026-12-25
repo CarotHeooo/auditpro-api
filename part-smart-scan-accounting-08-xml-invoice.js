@@ -159,6 +159,14 @@
     DOC_TYPES,
     WORKFLOW_STEPS,
     readCases, reviewBatch, confirmCase,
+    resetAccountView(){
+      verifiedSources.clear();
+      activeRecordId=selectedFieldKey=null;
+      statusMessage='';
+      uiView='home';
+      loadStore();
+      render();
+    },
     loadStore,
     saveStore,
     getStore: function () { return store || loadStore(); },

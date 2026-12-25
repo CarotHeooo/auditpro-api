@@ -347,12 +347,13 @@
     const start = p + '-01';
     const end = lastDayOfMonth(p);
     if (!isValidIsoDate(start) || !isValidIsoDate(end)) return { ok: false, error: 'Kỳ kế toán không hợp lệ: ' + p };
+    const before={periodLabel:state.periodLabel,periodStart:state.periodStart,periodEnd:state.periodEnd,logs:state.logs.slice()};
     const prev = state.periodLabel;
     state.periodLabel = p;
     state.periodStart = start;
     state.periodEnd = end;
     addAccLog('Đổi kỳ kế toán', `${prev || '—'} → ${p} (${start} đến ${end})`);
-    if (!saveState()) return { ok: false, error: 'Không lưu được kỳ kế toán mới (bộ nhớ đầy).' };
+    if (!saveState()) { Object.assign(state,before); return {ok:false,error:'Chưa đổi kỳ. Kiểm tra dung lượng và tải lại dữ liệu.'}; }
     return { ok: true, period: p, periodStart: start, periodEnd: end };
   }
 
@@ -535,9 +536,13 @@
     return st;
   }
 
+  // Compare the exact serialized snapshot, including writes from cloud restore/another tab.
+  let ledgerKey, ledgerSnapshot, stagingScan=false;
   function loadState() {
+    ledgerKey=storageKeyForWorkspace(getActiveWorkspaceId());
+    ledgerSnapshot=undefined;
     let raw = null;
-    try { const ls = getStorage(); raw = ls && ls.getItem(storageKeyForWorkspace(getActiveWorkspaceId())); } catch (e) {}
+    try { const ls = getStorage(); raw = ls.getItem(ledgerKey); ledgerSnapshot=raw??null; } catch (e) {}
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
@@ -557,14 +562,30 @@
     return state;
   }
 
+  function ledgerIsCurrent() {
+    try {
+      return ledgerKey===storageKeyForWorkspace(getActiveWorkspaceId()) &&
+        ledgerSnapshot===(getStorage().getItem(ledgerKey)??null);
+    } catch (_) { return false; }
+  }
+
   function saveState() {
+    if(stagingScan)return true;
+    if(!ledgerIsCurrent() || state?.recoveryNotice){
+      notify('Chưa lưu. Dữ liệu bị lỗi hoặc đã đổi ở cửa sổ khác. Tải lại đúng công ty và kiểm tra bản sao lưu.', 'error');
+      return false;
+    }
+    const previous=state?.updatedAt;
     try {
       const ls = getStorage();
       if (!ls) { notify('Trình duyệt không hỗ trợ lưu trữ cục bộ — không thể lưu bền vững.', 'error'); return false; }
       if (state && typeof state === 'object') state.updatedAt = new Date().toISOString();
-      ls.setItem(storageKeyForWorkspace(getActiveWorkspaceId()), JSON.stringify(state));
+      const data=JSON.stringify(state);
+      ls.setItem(ledgerKey,data);
+      ledgerSnapshot=data;
       return true;
     } catch (e) {
+      if(state)state.updatedAt=previous;
       notify('Không thể lưu dữ liệu kế toán (bộ nhớ đầy). Thao tác đã được hoàn tác.', 'error');
       return false;
     }
@@ -1004,6 +1025,56 @@
     return { ok: true, reversal: rev, original: orig };
   }
 
+  // Stage only the collections touched by voucher + journal. No async callbacks during staging.
+  function postScanVoucher(input, entry) {
+    if(!state)loadState();
+    const fail=msg=>({ok:false,errors:[msg]});
+    if(!ledgerIsCurrent()||state.recoveryNotice)return fail('Sổ đã thay đổi hoặc lỗi. Tải lại đúng công ty.');
+    if(!/^smartscan:.+/.test(input.sourceRef)||!entry.idempotencyKey||entry.date!==input.postDate)
+      return fail('Thiếu tham chiếu hoặc sai ngày ghi sổ.');
+    const prior=state;
+    const old=prior.vouchers.filter(x=>!x.voided&&x.sourceRef===input.sourceRef);
+    if(old.length>1)return fail('Nhiều chứng từ cùng nguồn. CẦN XÁC NHẬN.');
+    const v=old[0];
+    const linked=v?prior.journalEntries.filter(j=>j.voucherId===v.id&&!j.voided):[];
+    const clash=prior.journalEntries.find(j=>!j.voided&&j.idempotencyKey===entry.idempotencyKey);
+    if(clash||linked.length){
+      const j=linked[0];
+      const signature=lines=>JSON.stringify(lines.map(l=>[l.account,l.debit,l.credit]).sort());
+      const keys=['docNo','docDate','postDate','type','amount','vatRate','sellerMst','buyerMst','series','party','paymentMethod','debitAcc','creditAcc','amountExVat','vatAmount'];
+      if(linked.length!==1||clash!==j||!isPostedJE(j)||j.reversedById||j.date!==entry.date||
+        signature(j.lines)!==signature(entry.lines)||keys.some(k=>String(v[k]??'')!==String(input[k]??'')))
+        return fail('Đã có bút toán khác dữ liệu hoặc khác nguồn. Giữ nguyên chứng từ, kiểm tra trước khi điều chỉnh.');
+      return {ok:true,duplicate:true,voucher:v,entry:j};
+    }
+    const check=validateJournalEntry(entry);
+    if(!check.ok)return check;
+    if(check.totalDebit!==input.amount)return fail('Tổng Nợ khác tổng chứng từ. Kiểm tra lại định khoản.');
+    if(input.amountExVat!=null&&input.vatAmount!=null&&input.amountExVat+input.vatAmount!==input.amount)
+      return fail('Tiền hàng cộng VAT khác tổng thanh toán.');
+    const draft={...prior,logs:prior.logs.slice(),journalEntries:prior.journalEntries.slice(),
+      vouchers:prior.vouchers.map(x=>x===v?{...x,history:(x.history||[]).slice()}:x)};
+    let vr,jr;
+    state=draft;
+    stagingScan=true;
+    try {
+      vr=v?updateVoucher(v.id,input,{action:'Cập nhật từ Smart Scan'}):addVoucher(input);
+      if(!vr.ok)return vr;
+      jr=postJournalEntry({...entry,voucherId:vr.voucher.id});
+      if(!jr.ok)return jr;
+    } finally {
+      stagingScan=false;
+      state=prior;
+    }
+    const previous={vouchers:prior.vouchers,journalEntries:prior.journalEntries,logs:prior.logs};
+    Object.assign(prior,{vouchers:draft.vouchers,journalEntries:draft.journalEntries,logs:draft.logs});
+    if(!saveState()){
+      Object.assign(prior,previous);
+      return fail('Chưa lưu chứng từ và bút toán. Kiểm tra dung lượng và tải lại sổ.');
+    }
+    return {...jr,voucher:vr.voucher};
+  }
+
   function addVoucher(v) {
     if (!state) loadState();
     v = v || {};
@@ -1142,11 +1213,11 @@
     if (v.voided) return { ok: false, errors: ['Chứng từ đã hủy — không thể chỉnh sửa.'] };
     const p = patch && typeof patch === 'object' ? patch : {};
     const _linkedPosted = (state.journalEntries || []).find((j) => isPostedJE(j) && !j.reversedById && j.voucherId === v.id);
-    if (_linkedPosted && !(opts && opts.metaOnly) && ['amount', 'docDate', 'postDate', 'debitAcc', 'creditAcc', 'vatRate', 'type'].some((k) => p[k] !== undefined)) {
+    if (_linkedPosted && ['sellerMst','buyerMst','series','paymentMethod','amountExVat','vatAmount','docNo','amount', 'docDate', 'postDate', 'debitAcc', 'creditAcc', 'vatRate', 'type'].some((k) => p[k] !== undefined && String(p[k])!==String(v[k]??''))) {
       return { ok: false, errors: [`Chứng từ đã ghi sổ (${_linkedPosted.code || _linkedPosted.id}) — hãy đảo bút toán trước khi sửa số tiền, ngày, thuế suất hoặc tài khoản.`] };
     }
     const _curEffDate = String(v.postDate || v.docDate || '').trim();
-    if (!(opts && opts.metaOnly) && _curEffDate && isPeriodLocked(_curEffDate)) {
+    if (_curEffDate && isPeriodLocked(_curEffDate)) {
       return { ok: false, errors: [`Kỳ kế toán ${_curEffDate.slice(0, 7)} ĐÃ KHÓA — không thể sửa chứng từ.`] };
     }
     const errors = [];
@@ -7289,12 +7360,14 @@
     loadState,
     saveState,
     getState: function () { return state || loadState(); },
-    resetState: function (regimeId) { if (state) createAutoBackup('Trước khi đặt lại dữ liệu kế toán'); state = defaultState(); if (regimeId && REGIMES[regimeId]) { state.regime = regimeId; state.accounts = seedAccountsForRegime(regimeId); } saveState(); return state; },
+    resetState: function (regimeId) { const original=state||loadState(); if (state) createAutoBackup('Trước khi đặt lại dữ liệu kế toán'); state = defaultState(); if (regimeId && REGIMES[regimeId]) { state.regime = regimeId; state.accounts = seedAccountsForRegime(regimeId); } if(!saveState())state=original; return state; },
     seedAccountsForRegime,
     computeAccountBalances,
     validateJournalEntry,
     postJournalEntry,
     addVoucher,
+    postScanVoucher,
+    ledgerIsCurrent,
     updateVoucher,
     reconcileBank,
     parseMoneyVN,
