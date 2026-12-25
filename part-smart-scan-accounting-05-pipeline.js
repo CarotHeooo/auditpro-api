@@ -96,7 +96,7 @@
 
     prepareCase(rec);
     rec.step = 4;
-    rec.duplicates = detectDuplicates(rec, store ? store.records : []);
+    rec.duplicates = deferScanSave ? [] : detectDuplicates(rec, store ? store.records : []);
     rec.step = 5;
     rec.quality = validateOcrQuality(rec);
     rec.step = 6;
@@ -374,8 +374,7 @@
     const journalError = jRes && (jRes.error || (jRes.errors || []).join('; '));
     rec.versions.push({ ts: rec.updatedAt, note: rec.status === 'posted' ? 'Đã xác nhận, lưu kho chứng từ & ghi sổ' : `Đã lưu kho chứng từ (chưa ghi sổ: ${journalError || 'kiểm tra kỳ/TK'})` });
     if (!store) loadStore();
-    const saved = saveStore();
-    logAudit('confirm_post', rec.id, `voucher=${rec.linkedVoucherId} journal=${rec.linkedJournalId || ''}`);
+    const saved = logAudit('confirm_post', rec.id, `voucher=${rec.linkedVoucherId} journal=${rec.linkedJournalId || ''}`);
     return { ok: true, status: rec.status, journalOk: !!(jRes && jRes.ok), journalError: journalError || '', storeSaved: saved };
   }
 

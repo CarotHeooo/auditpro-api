@@ -902,14 +902,27 @@
           }
         }
         try{
+          let pendingSync=false,processed=0;
           for(const item of imported){
             if(currentProfileId()!==profile)throw Error('Đã đổi công ty.');
-            await autoProcessRecord(item);
+            if(item.ocrText && !item.pages.length && !item.attachments.some(a=>a.keepOriginal)){
+              // Synchronous text/PDF extraction can share a storage checkpoint.
+              deferScanSave=true;
+              try{runAnalysisPipeline(item,item.ocrText,[],'file-text');}
+              finally{deferScanSave=false;}
+              pendingSync=true;
+              if(++processed%25===0){
+                if(!saveStore())throw Error('Không đủ bộ nhớ để lưu lô.');
+                await new Promise(resolve=>setTimeout(resolve,0));
+              }
+            }else await autoProcessRecord(item);
             if(!item.rawText)item.status='pending';
           }
           if(imported.length){
             await reviewBatch(true);
             logAudit('batch',rec.id,'Tệp: '+imported.length);
+            if(pendingSync && global.navigator?.onLine!==false && typeof global.AuditProCloudSyncPush==='function')
+              Promise.resolve(global.AuditProCloudSyncPush()).catch(()=>{statusMessage='Chờ đồng bộ hồ sơ.';});
           }
           uiView='home';
           statusMessage='Đã nhận '+imported.length+' tệp. '+(blockedNames.length?'Bị chặn: '+blockedNames.join(', '):'')+

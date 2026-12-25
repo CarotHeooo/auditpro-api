@@ -331,6 +331,8 @@
     if (!canOffload) return rawStore;
     const clone = Object.assign({}, rawStore, {
       records: (rawStore.records || []).map((r) => Object.assign({}, r, {
+        // Similarity hints can be regenerated. Hard hits remain available for inspection.
+        duplicates: r.batchSource ? (r.duplicates||[]).filter(x=>x.severity!=='soft') : r.duplicates,
         attachments: (r.attachments || []).map((a) => {
           if (!a) return a;
           const c = Object.assign({}, a);
@@ -373,10 +375,13 @@
     return clone;
   }
 
+  let deferScanSave=false;
   function saveStore() {
+    if(deferScanSave)return true;
     if (!store) return false;
     try {
       if (!global.localStorage) return false;
+      store.updated_at=new Date().toISOString();
       global.localStorage.setItem(STORAGE_KEY, JSON.stringify(stripHeavyBlobsForLocalStorage(store)));
       // L11: Cập nhật mốc thời gian mỗi lần lưu để Cloud sync không ghi đè bản mới bằng bản cũ
       try { global.localStorage.setItem('auditpro_smart_scan_updated_at', new Date().toISOString()); } catch (_) {}
@@ -397,7 +402,7 @@
       detail: String(detail || '')
     });
     if (store.auditLog.length > 300) store.auditLog = store.auditLog.slice(0, 300);
-    saveStore();
+    return saveStore();
   }
 
   // ==================== HASHING (SHA-256 + PERCEPTUAL dHash) ====================
@@ -1729,7 +1734,7 @@
 
     prepareCase(rec);
     rec.step = 4;
-    rec.duplicates = detectDuplicates(rec, store ? store.records : []);
+    rec.duplicates = deferScanSave ? [] : detectDuplicates(rec, store ? store.records : []);
     rec.step = 5;
     rec.quality = validateOcrQuality(rec);
     rec.step = 6;
@@ -2007,8 +2012,7 @@
     const journalError = jRes && (jRes.error || (jRes.errors || []).join('; '));
     rec.versions.push({ ts: rec.updatedAt, note: rec.status === 'posted' ? 'Đã xác nhận, lưu kho chứng từ & ghi sổ' : `Đã lưu kho chứng từ (chưa ghi sổ: ${journalError || 'kiểm tra kỳ/TK'})` });
     if (!store) loadStore();
-    const saved = saveStore();
-    logAudit('confirm_post', rec.id, `voucher=${rec.linkedVoucherId} journal=${rec.linkedJournalId || ''}`);
+    const saved = logAudit('confirm_post', rec.id, `voucher=${rec.linkedVoucherId} journal=${rec.linkedJournalId || ''}`);
     return { ok: true, status: rec.status, journalOk: !!(jRes && jRes.ok), journalError: journalError || '', storeSaved: saved };
   }
 
@@ -3097,14 +3101,27 @@
           }
         }
         try{
+          let pendingSync=false,processed=0;
           for(const item of imported){
             if(currentProfileId()!==profile)throw Error('Đã đổi công ty.');
-            await autoProcessRecord(item);
+            if(item.ocrText && !item.pages.length && !item.attachments.some(a=>a.keepOriginal)){
+              // Synchronous text/PDF extraction can share a storage checkpoint.
+              deferScanSave=true;
+              try{runAnalysisPipeline(item,item.ocrText,[],'file-text');}
+              finally{deferScanSave=false;}
+              pendingSync=true;
+              if(++processed%25===0){
+                if(!saveStore())throw Error('Không đủ bộ nhớ để lưu lô.');
+                await new Promise(resolve=>setTimeout(resolve,0));
+              }
+            }else await autoProcessRecord(item);
             if(!item.rawText)item.status='pending';
           }
           if(imported.length){
             await reviewBatch(true);
             logAudit('batch',rec.id,'Tệp: '+imported.length);
+            if(pendingSync && global.navigator?.onLine!==false && typeof global.AuditProCloudSyncPush==='function')
+              Promise.resolve(global.AuditProCloudSyncPush()).catch(()=>{statusMessage='Chờ đồng bộ hồ sơ.';});
           }
           uiView='home';
           statusMessage='Đã nhận '+imported.length+' tệp. '+(blockedNames.length?'Bị chặn: '+blockedNames.join(', '):'')+
@@ -3531,6 +3548,11 @@
         const narrower=matches.filter(({root})=>party && [taxKey(cf(root,'sellerMst')),taxKey(cf(root,'buyerMst'))].includes(party));
         if(narrower.length===1) matches=narrower;
       }
+      // A contract can link an invoice and evidence that only names that contract.
+      if(!matches.length && !ref && contract){
+        const anchors=new Set(primary.filter(x=>refNo(x)&&refKey(cf(x,'contractRef'))===contract).map(refNo));
+        if(anchors.size===1)matches=groups.filter(g=>anchors.has(invoiceNumber(g.root)));
+      }
       if(matches.length===1 && caseRole(r)) matches[0].docs.push(r);
       else unmatched.push(r);
     }
@@ -3645,7 +3667,10 @@
     const v=vouchers.find(v=>v.sourceRef==='smartscan:'+r.id);
     const other=vouchers.find(x=>x!==v&&refKey(x.docNo)===invoiceNumber(r)&&taxKey(x.sellerMst)===taxKey(cf(r,'sellerMst'))&&refKey(x.series)===series&&String(x.docDate).slice(0,4)===date.slice(0,4));
     if(other)flag(r,'Trùng kho chứng từ',other.id,invoiceNumber(r),'Đối chiếu chứng từ đã có, không ghi lại.',total);
-    const ready=!issues.length;
+    // A later settlement may be legitimate. It still prevents automatic closure.
+    for(const issue of issues)issue.advisory=issue.field==='Ngày lập' && issue.actual>date && issue.actual<=todayISO()
+      && docs.some(d=>d.id===issue.key.split('|')[0] && ['payment','bank'].includes(caseRole(d)));
+    const ready=issues.every(i=>i.advisory);
     const je=account?.journalEntries||[];
     const linked=v?je.filter(j=>j.voucherId===v.id&&!j.voided&&(!j.status||j.status==='posted')):[];
     const j=linked[0];
@@ -3676,7 +3701,7 @@
       const detail=report?.postedEntries?.filter(x=>x.id===j.id)||[];
       if(detail.length!==1||detail[0].date!==date||view(detail[0].lines)!==view(expected))
         flag(r,'Dòng báo cáo '+j.code,detail.length?view(detail[0].lines):null,view(expected),'Kiểm tra nguồn bút toán và kỳ.');
-      const tax=global.AccountingPro.computeTaxSummary();
+      const tax=report?.caseTax || global.AccountingPro.computeTaxSummary();
       for(const [field,key] of [['vatInput','vatIn'],['vatOutput','vatOut'],['vatPayable','vatPayable']])
         amountCheck(r,'Báo cáo thuế '+field,report?.tax?.[field]??null,tax[key]);
       if([...(tax.duplicateVouchers||[]),...(tax.pendingPaymentVouchers||[]),...(tax.nonDeductibleCashVouchers||[])].some(x=>x.id===v.id))
@@ -3697,7 +3722,7 @@
     const set=caseGroups(),api=global.AccountingPro;
     let report=null,account=api?.getState();
     if(set.groups.some(g=>g.root.linkedJournalId)){
-      try{report=api.buildLiveSignableReportData();}catch(e){report=null;}
+      try{report={...api.buildLiveSignableReportData(),caseTax:api.computeTaxSummary()};}catch(e){report=null;}
     }
     set.cases=set.groups.map(g=>{
       const c=inspectCase(g,set.groups,account,report);
@@ -3753,6 +3778,8 @@
     if(!caseRecords().length)return '';
     return '<details class="ssa-card" style="overflow-wrap:anywhere" '+(uiView==='home'?'open':'')+'><summary><b>Đối chiếu hồ sơ và kiểm toán</b></summary>'+
       '<p>Phạm vi từng hóa đơn, một phiếu kho, một thanh toán, một hợp đồng và một dòng sao kê. Không cộng các chênh lệch chồng lặp.</p>'+
+      '<button type="button" class="ssa-btn" id="approveCases">Duyệt hóa đơn đủ điều kiện</button>'+
+      ((store.ruleUndo||[]).some(x=>x.owner===currentProfileId())?'<button type="button" class="ssa-btn" id="undoRule">Hoàn tác lần học gần nhất</button>':'')+
       '<button type="button" id="checkCases" class="ssa-btn">Kiểm tra lại và tải báo cáo</button>'+caseHtml(readCases(),true)+'</details>';
   }
   function exportCases(set){
@@ -3766,40 +3793,125 @@
   async function reviewBatch(download){
     if(!store)loadStore();
     const owner=currentProfileId();
-    for(const d of caseRecords()){
-      if(await checkSource(d))verifiedSources.set(d.id,d.fileHash);
-      else verifiedSources.delete(d.id);
+    const pending=caseRecords();
+    async function verifyNext(){
+      while(pending.length){
+        const d=pending.pop();
+        if(await checkSource(d))verifiedSources.set(d.id,d.fileHash);
+        else verifiedSources.delete(d.id);
+      }
     }
+    await Promise.all([verifyNext(),verifyNext()]);
     if(owner!==currentProfileId())throw Error('Đã đổi công ty.');
     const set=readCases();
     if(!recordCaseHistory(set)||!saveStore())throw Error('Chưa lưu được lịch sử. Kiểm tra dung lượng.');
     if(download)exportCases(set);
     return set;
   }
-  async function confirmCase(r){
+
+  function learnApproved(r){
+    const key=learnedKey(r),labels=learnLabels(r);
+    if(!key||!(r.typeCorrected||r.accountEdited||Object.keys(labels).length))return;
+    store.caseRules ||= {};
+    store.ruleUndo ||= [];
+    store.ruleUndo.push({key,owner:currentProfileId(),previous:store.caseRules[key]||null,source:r.id});
+    store.caseRules[key]={account:r.accountChoice||'',type:r.docTypeId,source:r.id,labels:{...store.caseRules[key]?.labels,...labels}};
+  }
+  function undoRule(){
+    const stack=store.ruleUndo||[];
+    const index=stack.map(x=>x.owner).lastIndexOf(currentProfileId());
+    if(index<0||caseBusy)return false;
+    const item=stack[index],current=store.caseRules[item.key];
+    if(!current||current.source!==item.source)return false;
+    if(item.previous)store.caseRules[item.key]=item.previous;
+    else delete store.caseRules[item.key];
+    stack.splice(index,1);
+    const reset=caseRecords().filter(r=>!r.linkedJournalId&&r.learned&&!r.accountEdited&&learnedKey(r)===item.key);
+    for(const r of reset){
+      r.accountChoice='';r.learned=false;
+      for(const [k,x] of Object.entries(r.fields))if(x.source==='learned-label'&&!x.verified)r.fields[k]=makeField('',0);
+      prepareCase(r);r.quality=validateOcrQuality(r);r.suggestion=caseSuggestion(r,suggestAccountingEntry(r));
+    }
+    if(!saveStore()){loadStore();return false;}
+    logAudit('undo_rule',item.source,'Hoàn tác gợi ý, giữ nguyên bút toán đã ghi.');
+    return true;
+  }
+  function eligible(c){
+    return !c.root.linkedJournalId && c.ready && c.docs.every(d=>d.fileHash&&verifiedSources.get(d.id)===d.fileHash);
+  }
+  function casePreview(c){
+    return 'HĐ '+cf(c.root,'docNo')+' · '+cf(c.root,'series')+' · '+cf(c.root,'docDate')+' · '+(cf(c.root,c.root.docTypeId==='vat_in'?'sellerName':'buyerName')||'CẦN XÁC NHẬN')+
+     '\n'+c.expected.map(l=>(l.debit?'Nợ ':'Có ')+l.account+' '+fmt(l.debit||l.credit)).join(' · ')+
+     c.issues.filter(i=>i.advisory).map(i=>'\nCảnh báo '+i.source+' · '+i.field+' '+i.actual+' / '+i.expected).join('');
+  }
+  function confirmLedgerList(message){
+    if(message.length<1400 || !global.document || !document.createElement('dialog').showModal)return global.confirm(message);
+    return new Promise(resolve=>{
+      const dialog=document.createElement('dialog');
+      dialog.style.cssText='max-width:min(92vw,640px);max-height:85vh;background:#f0f4f1;color:#24413c;border:1px solid #73938b;border-radius:12px';
+      const text=document.createElement('pre');
+      text.style.cssText='white-space:pre-wrap;overflow:auto;max-height:58vh;font:14px/1.55 system-ui';
+      text.textContent=message;dialog.append(text);
+      for(const [label,value] of [['Hủy','cancel'],['Xác nhận ghi sổ','ok']]){
+        const button=document.createElement('button');button.type='button';button.textContent=label;
+        button.style.cssText='background:#294f47;color:white;padding:12px;border-radius:9px;margin:4px';
+        button.onclick=()=>dialog.close(value);dialog.append(button);
+      }
+      dialog.onclose=()=>{dialog.remove();resolve(dialog.returnValue==='ok');};
+      document.body.append(dialog);dialog.showModal();
+    });
+  }
+  async function approveCases(single){
     if(caseBusy)return {ok:false,error:'Đang đối chiếu.'};
+    if(['viewer','readonly','read_only'].includes(global.getCloudSession?.()?.user?.role))
+      return {ok:false,error:'Tài khoản chỉ có quyền xem.'};
     caseBusy=true;
+    const owner=currentProfileId(),api=global.AccountingPro;
+    const caseUser=()=>{const u=global.getCloudSession?.()?.user;return u?.id||u?.username||'local';};
+    const approvalUser=caseUser(),ledger=api?.getState();
+    let count=0;
     try{
       const set=await reviewBatch(false);
-      const c=set.cases.find(c=>c.root===r);
-      if(!c||r.linkedJournalId||!c.ready||c.docs.some(d=>!d.fileHash||verifiedSources.get(d.id)!==d.fileHash))
-        return {ok:false,error:'CẦN XÁC NHẬN · Mở Đối chiếu hồ sơ. Chỉ ghi một lần từ hóa đơn đủ chứng từ.'};
-      if(!global.confirm('Xác nhận đã kiểm tra bản gốc, bên mua/bán và định khoản HĐ '+cf(r,'docNo')+'?\n'+c.expected.map(l=>(l.debit?'Nợ ':'Có ')+l.account+' '+fmt(l.debit||l.credit)).join('\n')))
-        return {ok:false,error:'Chưa xác nhận.'};
-      const result=confirmAndPostToAccounting(r,canPostCase);
-      if(result.journalOk){
-        const key=learnedKey(r);
-        const labels=learnLabels(r);
-        if(key&&(r.typeCorrected||r.accountEdited||Object.keys(labels).length)){
-          if(!store.caseRules)store.caseRules={};
-          store.caseRules[key]={account:r.accountChoice||'',type:r.docTypeId,source:r.id,labels:{...store.caseRules[key]?.labels,...labels}};
+      const targets=set.cases.filter(c=>(!single||c.root===single)&&eligible(c));
+      if(!targets.length)return {ok:false,error:'CẦN XÁC NHẬN · Chưa có hóa đơn đủ điều kiện ghi sổ.'};
+      const preview=targets.map(casePreview).join('\n\n');
+      const message='Duyệt '+targets.length+' hóa đơn sau khi kiểm tra bản gốc và định khoản? Các ngoại lệ còn lại giữ nguyên.\n\n'+preview;
+      if(!await confirmLedgerList(message))return {ok:false,error:'Chưa xác nhận.'};
+      if(owner!==currentProfileId()||api.getState()!==ledger||approvalUser!==caseUser())throw Error('Đã đổi công ty.');
+      const current=readCases().cases.filter(c=>(!single||c.root===single)&&eligible(c));
+      if(current.length!==targets.length||current.some((c,i)=>c.root!==targets[i].root)||current.map(casePreview).join('\n\n')!==preview)
+        throw Error('Hồ sơ đã thay đổi. Đối chiếu lại trước khi duyệt.');
+      let last;
+      const errors=[];
+      let processed=0;
+      const progress=hostEl?.querySelector('#approveCases');
+      for(const c of targets){
+        const r=c.root;
+        if(!eligible(c))continue;
+        // The ledger commits each voucher and journal with its original idempotency key.
+        // Checkpoint the larger OCR queue separately, leaving the ledger recoverable by sourceRef.
+        deferScanSave=targets.length>1;
+        try{last=confirmAndPostToAccounting(r,canPostCase);}
+        finally{deferScanSave=false;}
+        processed++;
+        if(last.journalOk){
+          count++;learnApproved(r);
+          if(!last.storeSaved)throw Error('Không lưu được liên kết, kiểm tra lại sổ.');
+          if(c.issues.some(i=>i.advisory))logAudit('accept_warning',r.id,casePreview(c));
+        }else errors.push(cf(r,'docNo')+' · '+(last.error||last.journalError||'CẦN XÁC NHẬN'));
+        if(targets.length>1 && (processed%10===0 || processed===targets.length)){
+          if(!saveStore())throw Error('Không thể lưu hàng đợi. Dừng sau '+processed+' hóa đơn.');
+          if(progress)progress.textContent='Đã xử lý '+processed+'/'+targets.length;
         }
-        await reviewBatch(true);
       }
-      return result;
-    }catch(e){return {ok:false,error:(r.linkedJournalId?'Đã ghi, không ghi lại. ':'')+'CẦN XÁC NHẬN · '+e.message};}
+      await reviewBatch(true);
+      if(single)return last||{ok:false,error:'Chứng từ đã thay đổi.'};
+      return {ok:!errors.length,count,error:errors.join(' | '),pending:set.cases.filter(c=>!c.root.linkedJournalId).length};
+    }catch(e){return {ok:false,count,error:(count?'Đã ghi '+count+' hóa đơn. Kiểm tra sổ trước khi thử lại. ':'')+'CẦN XÁC NHẬN · '+e.message};}
     finally{caseBusy=false;}
   }
+  function confirmCase(r){return r?approveCases(r):Promise.resolve({ok:false,error:'Thiếu chứng từ.'});}
+
   function caseControls(r,sug){
     if(!r.batchSource)return '';
     let html='';
@@ -3814,6 +3926,16 @@
     return html+old.map(d=>'<button type="button" class="ssa-btn" data-replace="'+esc(d.id)+'">Dùng bản này thay '+esc(d.title)+' · '+esc(d.id)+'</button>').join('');
   }
   function bindCaseControls(){
+    const approve=hostEl.querySelector('#approveCases');
+    if(approve)approve.onclick=async()=>{
+      if(caseBusy)return;
+      approve.disabled=true;
+      const res=await approveCases(null);
+      statusMessage=(res.count!=null?'Đã ghi '+res.count+' hóa đơn. ':'')+(res.error||'')+(res.pending?' Chờ xử lý '+res.pending+' hồ sơ.':'');
+      render();
+    };
+    const undo=hostEl.querySelector('#undoRule');
+    if(undo)undo.onclick=()=>{statusMessage=undoRule()?'Đã hoàn tác gợi ý gần nhất.':'CẦN XÁC NHẬN · Chưa hoàn tác.';render();};
     const btn=hostEl.querySelector('#checkCases');
     if(btn)btn.onclick=async()=>{try{await reviewBatch(true);statusMessage='Đã đối chiếu lại.';}catch(e){statusMessage=e.message;}render();};
     const select=hostEl.querySelector('#caseAccount');

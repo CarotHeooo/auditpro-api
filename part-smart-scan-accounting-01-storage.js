@@ -215,6 +215,8 @@
     if (!canOffload) return rawStore;
     const clone = Object.assign({}, rawStore, {
       records: (rawStore.records || []).map((r) => Object.assign({}, r, {
+        // Similarity hints can be regenerated. Hard hits remain available for inspection.
+        duplicates: r.batchSource ? (r.duplicates||[]).filter(x=>x.severity!=='soft') : r.duplicates,
         attachments: (r.attachments || []).map((a) => {
           if (!a) return a;
           const c = Object.assign({}, a);
@@ -257,10 +259,13 @@
     return clone;
   }
 
+  let deferScanSave=false;
   function saveStore() {
+    if(deferScanSave)return true;
     if (!store) return false;
     try {
       if (!global.localStorage) return false;
+      store.updated_at=new Date().toISOString();
       global.localStorage.setItem(STORAGE_KEY, JSON.stringify(stripHeavyBlobsForLocalStorage(store)));
       // L11: Cập nhật mốc thời gian mỗi lần lưu để Cloud sync không ghi đè bản mới bằng bản cũ
       try { global.localStorage.setItem('auditpro_smart_scan_updated_at', new Date().toISOString()); } catch (_) {}
@@ -281,6 +286,6 @@
       detail: String(detail || '')
     });
     if (store.auditLog.length > 300) store.auditLog = store.auditLog.slice(0, 300);
-    saveStore();
+    return saveStore();
   }
 
