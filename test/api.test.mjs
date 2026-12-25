@@ -87,11 +87,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.15', async () => {
+test('health trả phiên bản 2.4.16', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.15');
+  assert.equal(r.data.version, '2.4.16');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
