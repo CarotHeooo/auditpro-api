@@ -255,7 +255,7 @@ export default {
           for (const obj of (listed.objects || [])) {
             const k = String(obj.key || '');
             const baseName = k.split('/').pop() || '';
-            const isAcctBackup = /(?:^|[_-])accounting(?:[_-]|$)/i.test(baseName) || k.includes('accounting-pro/');
+            const isAcctBackup = /^\d+_[0-9a-f]+_accounting_[\w-]+\.json$/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
             deletedFiles++;

@@ -130,7 +130,35 @@ async function loadAccountingSnapshot(env, account) {
     if (Math.abs(dSum - cSum) > 1) unbalancedCount += 1;
   });
 
-  const openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit !== undefined ? st.openingVatCredit : (st.taxPolicy && st.taxPolicy.openingVatCredit)) || 0));
+  // Cùng quy tắc kết chuyển với web (computeVatCarryForward).
+  let openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit) || 0));
+  if (pStart) {
+    const quarterly = pEnd && (Date.parse(pEnd) - Date.parse(pStart)) > 45 * 86400000;
+    const seen = new Set();
+    const buckets = new Map();
+    vouchers.forEach((v) => {
+      if (v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
+      if (!isIsoDateTg(v.docDate) || v.docDate >= pStart) return;
+      const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
+      const amt = Number(v.amount);
+      if (!Number.isFinite(r) || r < 0 || r > 100 || !Number.isFinite(amt) || amt <= 0) return;
+      const has = (x) => x !== undefined && x !== null && x !== '' && Number.isFinite(Number(x)) && Number(x) >= 0;
+      const vat = has(v.vatAmount) ? Math.round(Number(v.vatAmount))
+        : has(v.amountExVat) ? Math.round(Number(v.amountExVat) * r / 100)
+          : (v.vatIncluded === false || v.amountIncludesVat === false) ? Math.round(amt * r / 100) : Math.round(amt * r / (100 + r));
+      const codeRaw = String(v.code || v.docNo || '').trim().toLowerCase().replace(/\s+/g, '');
+      const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
+      const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
+      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const key = code ? [v.type, party, serial, code, v.docDate.slice(0, 4)].join('|') : '';
+      if (key && seen.has(key)) return;
+      if (key) seen.add(key);
+      const m = Number(v.docDate.slice(5, 7));
+      const bk = v.docDate.slice(0, 4) + '-' + String(quarterly ? Math.ceil(m / 3) : m).padStart(2, '0');
+      buckets.set(bk, (buckets.get(bk) || 0) + (v.type === 'Hóa đơn đầu vào' ? vat : -vat));
+    });
+    Array.from(buckets.keys()).sort().forEach((k) => { openingVatCredit = Math.max(0, openingVatCredit + buckets.get(k)); });
+  }
   const vatBalance = vatOut - vatIn - openingVatCredit;
   return {
     wsName, regime, periodLabel,
