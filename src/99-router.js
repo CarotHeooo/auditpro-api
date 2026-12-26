@@ -298,14 +298,24 @@ export default {
         const items = body && Array.isArray(body.items) ? body.items : [];
         if (!items.length) return jsonResp({ ok: true, upserted: 0, conflicts: [], server_time: nowISO() }, 200, request, env);
         if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
+        const keys=new Set();
         // T3: Kiểm tra toàn bộ bản ghi trước khi ghi DB để tránh ghi dở dang
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
           if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
             return jsonResp({ error: `Bản ghi #${i + 1}: store hoặc id không hợp lệ (${it && it.store}/${it && it.id}). Chưa ghi bản ghi nào.` }, 400, request, env);
           }
+          const key=JSON.stringify([it.store,String(it.id)]);
+          if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
+          keys.add(key);
         }
-        const now = nowISO(); const stmts = []; const conflicts = [];
+        // Never issue the same revision twice, including two writes in one millisecond.
+        const tick=Date.now();
+        const now=new Date(Math.max(tick,...items.map(it=>{
+          const base=Date.parse(it.base_updated_at);
+          return base>=tick&&base<=tick+1000?base+1:tick;
+        }))).toISOString();
+        const stmts = []; const conflicts = [];
         for (const it of items) {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
           // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
@@ -316,22 +326,14 @@ export default {
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
           const upRes = await env.DB.prepare(
-            it.force
-              ? `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(account_id, store, id) DO UPDATE SET
-                   audit_id = excluded.audit_id, data = excluded.data,
-                   updated_at = excluded.updated_at, deleted = excluded.deleted`
-              : `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+            `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
                  VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, store, id) DO UPDATE SET
                    audit_id = excluded.audit_id, data = excluded.data,
                    updated_at = excluded.updated_at, deleted = excluded.deleted
-                 WHERE ? <> '' AND records.updated_at <= ?`
+                 WHERE ? <> '' AND records.updated_at = ?`
           ).bind(
-            ...(it.force
-              ? [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted]
-              : [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt])
+            account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt
           ).run();
           const changed = Number((upRes && upRes.meta && upRes.meta.changes) || 0);
           if (changed > 0) {
