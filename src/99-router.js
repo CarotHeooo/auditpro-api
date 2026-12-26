@@ -111,6 +111,7 @@ export default {
           403, request, env);
       }
 
+      if(path==='/api/approvals')return await paymentApprovals(request,env,account,url);
       if (path.startsWith('/api/admin/')) return await handleAdminUsers(request, env, account, path);
 
       // --- Telegram theo tai khoan ---
