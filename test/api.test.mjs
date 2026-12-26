@@ -87,11 +87,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.20', async () => {
+test('health trả phiên bản 2.4.21', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.20');
+  assert.equal(r.data.version, '2.4.21');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -288,3 +288,52 @@ assert.equal(rows[1].payer,c.user.id)
 assert.equal(rows[1].reviewer,b.user.id)
 assert.equal(rows[1].maker,a.user.id)
 })
+
+
+test('Cloud storage: SHA-256 verify, dedup ref_count, locked period 409, usage & cloud-data cleanup', async () => {
+  const h = createHarness();
+  const { token, user } = await h.bootstrapAndLogin();
+  const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x54, 0x45, 0x53, 0x54]);
+  const b64 = Buffer.from(pdf).toString('base64');
+  const digest = await crypto.subtle.digest('SHA-256', pdf);
+  const sha = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+
+  // Reject bad SHA-256
+  const bad = await h.call('POST', '/api/files/upload', { token, body: { name: 'a.pdf', contentType: 'application/pdf', base64: b64, sha256: '00'.repeat(32) } });
+  assert.equal(bad.status, 400);
+
+  // First upload stores object
+  const u1 = await h.call('POST', '/api/files/upload', { token, body: { name: 'a.pdf', contentType: 'application/pdf', base64: b64, sha256: sha } });
+  assert.equal(u1.status, 201);
+  assert.equal(u1.data.sha256, sha);
+  assert.equal(u1.data.deduplicated, false);
+  assert.equal(u1.data.ref_count, 1);
+
+  // Duplicate upload reuses object
+  const u2 = await h.call('POST', '/api/files/upload', { token, body: { name: 'a_copy.pdf', contentType: 'application/pdf', base64: b64, sha256: sha } });
+  assert.equal(u2.status, 200);
+  assert.equal(u2.data.deduplicated, true);
+  assert.equal(u2.data.key, u1.data.key);
+  assert.equal(u2.data.ref_count, 2);
+
+  // Locked period blocks delete
+  const lk = await h.call('DELETE', `/api/files/${encodeURIComponent(u1.data.key)}?periodLocked=1`, { token });
+  assert.equal(lk.status, 409);
+
+  // Unlink 1st reference keeps object
+  const d1 = await h.call('DELETE', `/api/files/${encodeURIComponent(u1.data.key)}`, { token });
+  assert.equal(d1.status, 200);
+  assert.equal(d1.data.object_removed, false);
+  assert.equal(d1.data.remaining_refs, 1);
+
+  // DELETE /api/cloud-data cleans up both R2 and cloud_files
+  const cd = await h.call('DELETE', '/api/cloud-data', { token });
+  assert.equal(cd.status, 200);
+  const cnt = h.DB._db.prepare('SELECT COUNT(*) AS c FROM cloud_files WHERE account_id = ?').get(user.id);
+  assert.equal(Number(cnt.c), 0);
+
+  // Usage reports 0 bytes
+  const ug = await h.call('GET', '/api/storage/usage', { token });
+  assert.equal(ug.status, 200);
+  assert.equal(ug.data.usage.r2.total_bytes, 0);
+});
