@@ -30,6 +30,13 @@
         store = Object.assign(defaultStore(), parsed);
         store.settings = Object.assign(defaultStore().settings, parsed.settings || {});
         if (!Array.isArray(store.auditLog)) store.auditLog = [];
+        for(const r of store.records)if(r?.compactScan===1){
+          for(const [key,f] of Object.entries(r.fields||{}))r.fields[key]={...makeField('',0),...f};
+          if(r.sameOcrText)r.ocrText=r.rawText;
+          if(r.quality?.recheck)r.quality=validateOcrQuality(r);
+          delete r.sameOcrText;
+          delete r.compactScan;
+        }
         return store;
       } catch (e) {
         let key = '';
@@ -103,14 +110,16 @@
     if (!rec) return;
     saveStore(); // 2a tu luu ngay
     try {
-      const texts = []; const boxes = [];
+      const texts = []; const boxes = []; let uncertain=false;
       for (let pi = 0; pi < (rec.pages || []).length; pi++) {
         const pg = rec.pages[pi];
         if (!pg.processedDataUrl && pg.blobStored) { try { await hydrateRecordImages(rec); } catch (e) {} }
-        const r1 = await runLocalTesseract(pg.processedDataUrl || pg.originalDataUrl);
-        if(rec.batchSource && (!r1.ok || !r1.text || r1.confidence<60))rec.ocrUncertain=true;
+        const r1 = await readScanPage(pg,pi);
+        if(!r1.ok||!r1.text?.trim()||r1.confidence<60||r1.conflict)uncertain=true;
+
         if (r1.ok && r1.text) { texts.push(`[Trang ${pi + 1}]\n` + r1.text); boxes.push(...(r1.wordBoxes || [])); }
       }
+      if(rec.pages?.length)rec.ocrUncertain=uncertain;
       const allText = [texts.join('\n\n'), rec.ocrText || ''].filter(Boolean).join('\n\n');
       if (allText.trim()) runAnalysisPipeline(rec, allText, boxes, texts.length ? 'local-tesseract' : 'file-text'); // 4a+5a tu doc, tu dien
     } catch (e) {}
@@ -250,7 +259,7 @@
                 idbPutPageBlob(payload).then((ok) => {
                   pg._blobSaving = false;
                   if (ok) {
-                    pg.blobStored = true;
+                    pg.blobStored = payload.processedDataUrl===pg.processedDataUrl;
                     try { saveStore(); } catch (_) {}
                   } else {
                     statusMessage = 'Cảnh báo: không lưu được ảnh gốc vào IndexedDB — giữ tạm trong bộ nhớ cục bộ.';
@@ -266,6 +275,20 @@
         })
       }))
     });
+    // Preserve originals, user edits, history and all non-default field metadata.
+    for(const r of clone.records){
+      if(!r.batchSource||!r.rawText)continue;
+      r.compactScan=1;
+      if(r.ocrText===r.rawText){delete r.ocrText;r.sameOcrText=true;}
+      const defaults=makeField('',0);
+      r.fields=Object.fromEntries(Object.entries(r.fields||{}).map(([key,f])=>{
+        const entry={...f};
+        for(const k of Object.keys(defaults))if(entry[k]===defaults[k])delete entry[k];
+        if(Array.isArray(entry.history)&&!entry.history.length)delete entry.history;
+        return [key,entry];
+      }));
+      if(r.quality?.checks)r.quality={...r.quality,recheck:true,checks:r.quality.checks.filter(x=>x.status==='fail')};
+    }
     return clone;
   }
 

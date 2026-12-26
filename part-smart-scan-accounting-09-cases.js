@@ -93,7 +93,11 @@
     }
     if(!cf(r,'docDate'))capture('docDate',/(?:ngày|ngày lập)\s*:?\s*(20\d\d-\d\d-\d\d)/iu);
     if(!cf(r,'vatAmount'))capture('vatAmount',/tiền thuế(?: gtgt)?\s*:\s*(0)\s*(?:đ|$)/imu);
-    const learned=store.caseRules?.[learnedKey(r)];
+    const rule=store.caseRules?.[learnedKey(r)];
+    const source=rule&&store.records.find(x=>x.id===rule.source&&x.profileId===currentProfileId());
+    const ledger=source&&global.AccountingPro?.getState();
+    const proof=ledger?.journalEntries?.find(x=>x.id===source.linkedJournalId&&x.voucherId===source.linkedVoucherId&&!x.voided&&!x.reversedById&&x.status==='posted');
+    const learned=proof&&ledger.vouchers.some(v=>v.id===source.linkedVoucherId&&v.sourceRef==='smartscan:'+source.id&&!v.voided)?rule:null;
     // Only reuse label positions, never a value from an earlier invoice.
     if(learned?.labels && learned.type===r.docTypeId){
       for(const [k,label] of Object.entries(learned.labels)){
@@ -105,9 +109,12 @@
         }
       }
     }
-    if(learned && !hit && !sale && !buy && (!caseRole(r)||caseRole(r)==='invoice'))setCaseType(r,learned.type);
+
     if(learned && learned.type===r.docTypeId && !r.accountChoice){
-      r.accountChoice=learned.account;r.learned=true;
+      const items=x=>(x.lineItems||[]).map(i=>normText(i.name)).filter(Boolean).sort().join('|');
+      if(items(source)===items(r)&&proof.lines.some(l=>l.account===learned.account)){
+        r.accountChoice=learned.account;r.learned=true;
+      }
     }
   }
 
@@ -151,7 +158,7 @@
   }
   function caseGroups(){
     const all=caseRecords(),primary=[],copies=[],unmatched=[],replaced=[];
-    const hashes=new Map();
+    const hashes=new Map(),options=new Map();
     for(const r of all.slice().reverse()){
       if(r.replacedBy && all.some(x=>x.id===r.replacedBy)){replaced.push(r);continue;}
       if(r.fileHash && hashes.has(r.fileHash)){copies.push([r,hashes.get(r.fileHash)]);continue;}
@@ -172,13 +179,33 @@
         const anchors=new Set(primary.filter(x=>refNo(x)&&refKey(cf(x,'contractRef'))===contract).map(refNo));
         if(anchors.size===1)matches=groups.filter(g=>anchors.has(invoiceNumber(g.root)));
       }
-      if(matches.length===1 && caseRole(r)) matches[0].docs.push(r);
-      else unmatched.push(r);
+      const refs=Array.from(String(r.rawText||'').matchAll(/(?:số hóa đơn|hóa đơn số|tham chiếu hóa đơn|invoice no\.?)\s*[:#]?\s*(\d{1,8})(?!\d)/giu),m=>m[1]);
+      const multi=new Set(refs).size>1||/(?:số hóa đơn|hóa đơn số)\s*[:#]?\s*\d+\s*[,;+&]\s*\d+/iu.test(r.rawText||'');
+      if(matches.length===1 && caseRole(r)&&!multi)matches[0].docs.push(r);
+      else {
+        unmatched.push(r);
+        if(!['bank','payment'].includes(caseRole(r)))continue;
+        const partner=taxKey(cf(r,'partnerTax')||cf(r,'sellerMst'));
+        const amount=caseMoney(r,'total'),day=cf(r,'docDate');
+        const choices=groups.filter(({root:x})=>{
+          const party=taxKey(cf(x,x.docTypeId==='vat_out'?'buyerMst':'sellerMst'));
+          if(!partner||partner!==party||!amount||!day||cf(x,'docDate')>day)return false;
+          if(contract&&cf(x,'contractRef')&&contract!==refKey(cf(x,'contractRef')))return false;
+          if(multi)return refs.includes(invoiceNumber(x));
+          if(ref&&ref!==invoiceNumber(x))return false;
+          return caseMoney(x,'total')===amount;
+        });
+        if(choices.length)options.set(r.id,choices.map(({root:x})=>[cf(x,'series'),invoiceNumber(x),cf(x,'docDate'),fmt(caseMoney(x,'total')),x.id].join(' · ')));
+      }
     }
-    return {groups,copies,unmatched,replaced};
+    return {groups,copies,unmatched,replaced,options};
   }
 
 
+  function uncertainFields(r){
+    return Object.entries(r.fields||{}).filter(([k,f])=>f?.bbox?.confidence<60&&!f.verified&&
+      ['docNo','series','docDate','sellerMst','buyerMst','total','vatAmount','vatRate','subtotal'].includes(k)).map(([k])=>k);
+  }
   function inspectCase(g,groups,account,report,ledgerCurrent,reused){
     const {root:r,docs}=g;
     const issues=[],sale=r.docTypeId==='vat_out',own=taxKey(currentCompanyMst());
@@ -262,6 +289,7 @@
       if(d.hybridDiff?.length)need(d,'OCR và AI','Xử lý trường đọc khác nhau');
       if((d.rawText.match(/(?:số hóa đơn|hóa đơn số)\s*[:#]?\s*[0-9]+/giu)||[]).length>1)
         need(d,'Nhiều tham chiếu','Tách riêng từng hóa đơn để kiểm chứng');
+      for(const k of uncertainFields(d))need(d,'Đọc lại '+k,'Xác nhận vùng chữ trên ảnh');
       if(d.ocrUncertain)need(d,'Chất lượng OCR','Quét lại bản rõ hơn');
       if(d===r)continue;
       if(role==='stock' && (r.lineItems?.length||d.lineItems?.length)){
@@ -327,7 +355,19 @@
         const delta=new Map();
         for(const [lines,sign] of [[expected,1],[j.lines,-1]])for(const l of lines)delta.set(l.account,(delta.get(l.account)||0)+sign*(l.debit-l.credit));
         const adjustment=[...delta].filter(([,n])=>n).map(([k,n])=>(n>0?'Nợ ':'Có ')+k+' '+fmt(Math.abs(n))).join(', ');
-        flag(r,'Định khoản '+j.code,view(j.lines),view(expected),'Đề xuất sau phê duyệt: '+(adjustment||'kiểm tra kết cấu từng dòng'),[...delta.values()].reduce((n,v)=>n+Math.max(0,v),0));
+        const changed=[...delta].filter(([,n])=>n);
+        const balances=global.AccountingPro.computeAccountBalances();
+        const projected=changed.map(([code,n])=>{
+          const row=balances.find(x=>x.code===code);
+          if(!row||!Number.isSafeInteger(row.closeD-row.closeC+n))return null;
+          const balance=x=>(x<0?'Có ':x>0?'Nợ ':'')+fmt(Math.abs(x));
+          const start=row.closeD-row.closeC;
+          return 'TK '+code+' '+balance(start)+' → '+balance(start+n);
+        });
+        const valid=changed.length&&changed.every(([,n])=>Number.isSafeInteger(n))&&changed.reduce((s,[,n])=>s+n,0)===0&&
+          !j.reversedById&&linked.length===1&&j.date===date&&date>=account.periodStart&&date<=account.periodEnd&&projected.every(Boolean);
+        const proposal=valid?'Mô phỏng riêng bút toán này, chưa ghi sổ. '+adjustment+'. Số dư cuối kỳ dự kiến · '+projected.join(' · '):'CẦN XÁC NHẬN · Kiểm tra kết cấu từng dòng, kỳ và liên kết trước khi mô phỏng.';
+        flag(r,'Định khoản '+j.code,view(j.lines),view(expected),proposal,changed.reduce((n,[,v])=>n+Math.max(0,v),0));
       }
       for(const code of new Set(expected.map(l=>l.account))){
         const row=report?.tb?.find(x=>x.code===code);
@@ -416,14 +456,17 @@
         '<ul>'+c.docs.map(line).join('')+'</ul><b>Kiểm toán · '+c.issues.length+' điểm cần xử lý</b><ol>'+c.issues.map(finding).join('')+'</ol>'+
         (h.length?'<details><summary>Lịch sử đối chiếu ('+h.length+')</summary>'+h.map(x=>'<p>'+esc(x.at)+' · '+esc(x.state)+' · '+esc(x.ids.join(', '))+'</p><ul>'+x.issues.map(finding).join('')+'</ul>').join('')+'</details>':'')+'</section>';
     }).join('')+
-    (set.unmatched.length?'<h4>CẦN XÁC NHẬN · Chưa ghép được</h4><ul>'+set.unmatched.map(line).join('')+'</ul>':'')+
+    (set.unmatched.length?'<h4>CẦN XÁC NHẬN · Chưa ghép được</h4><ul>'+set.unmatched.map(d=>{
+      const choices=set.options.get(d.id);
+      return line(d)+(choices?'<li><b>CẦN XÁC NHẬN · Đối chiếu tham chiếu và phân bổ trước khi ghép</b><ul>'+choices.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></li>':'');
+    }).join('')+'</ul>':'')+
     set.copies.map(([d,x])=>'<p><b>Trùng tệp, chỉ tính một lần</b> · '+esc(evidenceLabel(d))+' = '+esc(evidenceLabel(x))+'</p>').join('')+
     set.replaced.map(d=>'<p>Đã thay thế · '+esc(evidenceLabel(d))+' → '+esc(d.replacedBy)+' '+button(d.id,'Xem')+'</p>').join('');
   }
   function renderCases(){
     if(!caseRecords().length)return '';
     return '<details class="ssa-card" style="overflow-wrap:anywhere" '+(uiView==='home'?'open':'')+'><summary><b>Đối chiếu hồ sơ và kiểm toán</b></summary>'+
-      '<p>Phạm vi từng hóa đơn, một phiếu kho, một thanh toán, một hợp đồng và một dòng sao kê. Không cộng các chênh lệch chồng lặp.</p>'+
+      '<p>Đối chiếu từng hóa đơn với phiếu kho, hợp đồng và các cặp thanh toán – sao kê cùng ngày. Khoản chi liên quan nhiều hóa đơn cần xác nhận phân bổ.</p>'+
       '<button type="button" class="ssa-btn" id="approveCases">Duyệt hóa đơn đủ điều kiện</button>'+
       ((store.ruleUndo||[]).some(x=>x.owner===currentProfileId())?'<button type="button" class="ssa-btn" id="undoRule">Hoàn tác lần học gần nhất</button>':'')+
       '<button type="button" id="checkCases" class="ssa-btn">Kiểm tra lại và tải báo cáo</button>'+caseHtml(readCases(),true)+'</details>';

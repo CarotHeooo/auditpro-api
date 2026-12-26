@@ -182,9 +182,10 @@
     if (!global.Tesseract || typeof global.Tesseract.recognize !== 'function') {
       return { ok: false, error: 'Chưa nạp Tesseract.js trên thiết bị. Bạn có thể dán văn bản OCR hoặc bấm ✨ AI Vision.' };
     }
+    let timer;
     try {
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('OCR cục bộ quá thời gian (60s) — thử chụp rõ hơn hoặc dùng ✨ AI Vision.')), 60000)
+        timer=setTimeout(() => reject(new Error('OCR cục bộ quá thời gian (60s) — thử chụp rõ hơn hoặc dùng ✨ AI Vision.')), 60000)
       );
       const res = await Promise.race([global.Tesseract.recognize(dataUrl, 'vie+eng'), timeoutPromise]);
       const text = (res && res.data && res.data.text) || '';
@@ -201,7 +202,22 @@
       return { ok: true, text, wordBoxes, confidence: avgConf, rotateHint, engine: 'local-tesseract' };
     } catch (e) {
       return { ok: false, error: (e && e.message) ? e.message : 'Lỗi chạy OCR cục bộ.' };
-    }
+    } finally {clearTimeout(timer);}
+  }
+
+  async function readScanPage(pg,pi) {
+    const primary=pg.processedDataUrl||pg.originalDataUrl;
+    const first=await runLocalTesseract(primary);
+    const mapBoxes=result=>({...result,wordBoxes:(result.wordBoxes||[]).map(w=>({...w,pageIndex:pi}))});
+    if(first.ok&&first.text?.trim()&&first.confidence>=60)return mapBoxes(first);
+    if(!pg.originalDataUrl||primary===pg.originalDataUrl||!global.Tesseract||!first.ok)return mapBoxes(first);
+    const second=await runLocalTesseract(pg.originalDataUrl);
+    if(!second.ok||!second.text?.trim())return mapBoxes(first);
+    // Never project original coordinates onto a dewarped image.
+    const numbers=text=>String(text||'').match(/[0-9]+/g)?.join('|')||'';
+    const conflict=!!numbers(first.text)&&numbers(first.text)!==numbers(second.text);
+    const chosen=second.confidence>first.confidence?{...second,wordBoxes:[]}:mapBoxes(first);
+    return {...chosen,conflict};
   }
 
   function confirmAndPostToAccounting(rec, opts) {
@@ -211,6 +227,8 @@
     if(store&&!store.records.includes(rec)&&draftQueues.get(rec)!==store)return {ok:false,error:'Phiên Smart Scan đã thay đổi. Mở lại hồ sơ.'};
     if (rec.batchSource && opts!==canPostCase) return {ok:false,error:'CẦN XÁC NHẬN · Đối chiếu hồ sơ trước khi ghi sổ.'};
     if (rec.profileId && rec.profileId!==currentProfileId())return {ok:false,error:'Khác công ty.'};
+    if (uncertainFields(rec).length)return {ok:false,error:'CẦN XÁC NHẬN · Kiểm tra các trường OCR có độ tin cậy thấp.'};
+    if (rec.ocrUncertain)return {ok:false,error:'CẦN XÁC NHẬN · OCR thiếu trang, độ tin cậy thấp hoặc các lần đọc khác số. Quét lại bản rõ.'};
     if (rec.linkedJournalId) {
       return { ok: false, error: 'Chứng từ này đã được ghi sổ rồi — chặn ghi trùng.' };
     }

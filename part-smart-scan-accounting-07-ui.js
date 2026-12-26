@@ -210,6 +210,7 @@
                     <span class="ssa-badge ${isLow ? 'warn' : (f.verified ? 'ok' : '')}">${f.verified ? 'Đã kiểm' : (f.confidence ? f.confidence + '%' : 'Trống')}</span>
                   </label>
                   <input type="text" data-ssa-field="${esc(k)}" value="${esc(val)}" />
+                  ${isLow&&!rec.linkedJournalId?'<button type="button" class="ssa-btn" data-review-field="'+esc(k)+'">Xác nhận theo bản gốc</button>':''}
                 </div>
               `;
             }).join('')}
@@ -786,7 +787,7 @@
         render();
         let rec = ensureActiveRecord();
         const imported=[];
-        const profile=currentProfileId();
+        const profile=currentProfileId(),queue=store;
         const BLOCKED_EXT = new Set(['svg', 'html', 'htm', 'xhtml', 'js', 'mjs', 'cjs', 'php', 'exe', 'bat', 'cmd', 'sh', 'scr', 'msi', 'vbs']);
         const IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'heic', 'heif']);
         const TEXT_EXT = new Set(['txt', 'csv', 'tsv', 'json', 'xml']);
@@ -800,13 +801,14 @@
             blockedNames.push(name);
             continue;
           }
-          if(currentProfileId()!==profile){statusMessage='Đã đổi công ty. Dừng nhập.';render();return;}
+          if(queue!==store||currentProfileId()!==profile){statusMessage='Đã đổi công ty. Dừng nhập.';render();return;}
           if(imported.length || rec.rawText || rec.pages.length || rec.batchSource || rec.linkedJournalId){
             rec=newScanRecord(name);store.records.unshift(rec);activeRecordId=rec.id;
           }
           rec.batchSource=true;rec.title=name;rec.attachments=[];imported.push(rec);
           if(f.size>25000000){rec.incomplete=true;blockedNames.push(name);continue;}
           await retainCaseSource(rec,f);
+          if(queue!==store||currentProfileId()!==profile)return;
           const isImg = mime.startsWith('image/') || IMAGE_EXT.has(ext);
           if (isImg) {
             try {
@@ -904,7 +906,7 @@
         try{
           let pendingSync=false,processed=0;
           for(const item of imported){
-            if(currentProfileId()!==profile)throw Error('Đã đổi công ty.');
+            if(queue!==store||currentProfileId()!==profile)throw Error('Đã đổi công ty.');
             if(item.ocrText && !item.pages.length && !item.attachments.some(a=>a.keepOriginal)){
               // Synchronous text/PDF extraction can share a storage checkpoint.
               deferScanSave=true;
@@ -1001,11 +1003,12 @@
           if (!rec.pages.length) return;
           statusMessage = `Đang chạy OCR cục bộ ${rec.pages.length} trang trên thiết bị (vie+eng)...`;
           render();
-          const texts = []; const boxes = []; let lastErr = ''; let lowConfHint = ''; let confSum = 0; let confCnt = 0;
+          const texts = []; const boxes = []; let uncertain=false; let lastErr = ''; let lowConfHint = ''; let confSum = 0; let confCnt = 0;
           for (let pi = 0; pi < rec.pages.length; pi++) {
             const pg = rec.pages[pi];
             if (!pg.processedDataUrl && pg.blobStored) { try { await hydrateRecordImages(rec); } catch (e) {} }
-            const r1 = await runLocalTesseract(pg.processedDataUrl || pg.originalDataUrl);
+            const r1 = await readScanPage(pg,pi);
+            if(!r1.ok||!r1.text?.trim()||r1.confidence<60||r1.conflict)uncertain=true;
             if (r1.ok && r1.text) {
               texts.push(`[Trang ${pi + 1}]\n` + r1.text);
               boxes.push(...(r1.wordBoxes || []));
@@ -1013,6 +1016,7 @@
               if (r1.rotateHint) lowConfHint = r1.rotateHint;
             } else if (r1.error) lastErr = r1.error;
           }
+          if(rec.pages.length)rec.ocrUncertain=uncertain;
           if (texts.length) {
             runAnalysisPipeline(rec, texts.join('\n\n'), boxes, 'local-tesseract');
             const avgC = confCnt ? Math.round(confSum / confCnt) : 0;
@@ -1156,8 +1160,19 @@
 
     hostEl.querySelectorAll('[data-ssa-field]').forEach((inp) => {
       const key = inp.dataset.ssaField;
+      const verify=inp.parentElement.querySelector('[data-review-field]');
+      if(verify)verify.onclick=()=>{
+        if(!inp.isConnected||!inp.value.trim())return;
+        if(global.confirm('Đã đối chiếu giá trị “'+inp.value+'” với chứng từ gốc?'))inp.dispatchEvent(new Event('change'));
+      };
       inp.addEventListener('focus', () => {
         selectedFieldKey = key;
+        const rec=ensureActiveRecord(),page=rec.fields[key]?.bbox?.pageIndex;
+        if(Number.isInteger(page)&&rec.pages[page]){
+          rec.activePageIdx=page;
+          const canvas=hostEl.querySelector('#ssaMainCanvas');
+          if(canvas)canvas.dataset.mode='processed';
+        }
         drawActiveCanvas();
       });
       inp.addEventListener('change', () => {
