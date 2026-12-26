@@ -206,9 +206,9 @@ export default {
         const serialized = JSON.stringify(clean);
         const checksum = await sha256Hex(serialized);
         const now = nowISO();
-        const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}`;
+        const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}_${randomToken(4)}`;
         const r2Key = `backups/${account.id}/${id}.json`;
-        await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+        await guardedBucketPut(env,r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
         await env.DB.prepare(
           'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
         ).bind(id, account.id, Number(body.schema_version) || 4, checksum, recordCount, r2Key,
@@ -391,6 +391,9 @@ export default {
       // --- Storage Usage & Quota (v2.4.21) ---
       if (request.method === 'GET' && path === '/api/storage/usage') {
         const usage = await computeStorageUsage(env, account.id);
+        const used=await bucketInventory(env);
+        usage.r2.shared_pct=Math.round(used/R2_QUOTA_BYTES*1000)/10;
+        usage.r2.upload_blocked ||= used>=Math.floor(R2_QUOTA_BYTES*R2_HARD_STOP_PCT/100);
         return jsonResp({ ok: true, usage }, 200, request, env);
       }
 
@@ -457,14 +460,14 @@ export default {
         const cap95 = Math.floor(R2_QUOTA_BYTES * R2_HARD_STOP_PCT / 100);
         if (beforeUsage.r2.total_bytes + bin.length > cap95) {
           return jsonResp({
-            error: `Bộ nhớ R2 đã chạm ngưỡng 95% (${beforeUsage.r2.pct}%). Tạm khóa tải lên mới để giữ gói $0 — hãy xoá bớt bản sao lưu cũ.`,
+            error: `Bộ nhớ R2 đã chạm ngưỡng 95% (${beforeUsage.r2.pct}%). Tạm khóa tải lên mới theo giới hạn đã cấu hình — hãy xoá bớt bản sao lưu cũ.`,
             code: 'STORAGE_QUOTA_95',
             usage: beforeUsage,
           }, 507, request, env);
         }
         const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
-        await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
+        await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
         await env.DB.prepare(
           `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
@@ -641,6 +644,7 @@ export default {
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
     } catch (err) {
+      if(err?.code==='STORAGE_QUOTA_95')return jsonResp({error:err.message,code:err.code},507,request,env);
       console.error('Worker API error:', err && err.stack ? err.stack : err);
       return jsonResp({ error: 'Lỗi server nội bộ. Vui lòng thử lại sau.', code: 'INTERNAL_ERROR' }, 500, request, env);
     }

@@ -232,3 +232,47 @@ async function computeStorageUsage(env, accountId) {
     ].filter(Boolean),
   };
 }
+
+// Count the whole bound bucket, including legacy files and Telegram, without exposing keys.
+async function bucketInventory(env){
+  let bytes=0,cursor;
+  for(let page=0;page<40;page++){
+    const part=await env.FILES.list({limit:1000,cursor});
+    for(const file of part.objects){
+      if(!Number.isSafeInteger(file.size)||file.size<0)throw Error('Không đọc được dung lượng R2.');
+      bytes+=file.size;
+    }
+    if(!part.truncated)return bytes;
+    if(!part.cursor||part.cursor===cursor)break;
+    cursor=part.cursor;
+  }
+  throw Error('Chưa kiểm kê đủ dung lượng R2.');
+}
+// Reserve before listing: another upload is either still reserved or already visible in R2.
+// A completed upload can be counted twice briefly, which is safer than overbooking.
+async function guardedBucketPut(env,key,data,opts){
+  const bytes=typeof data==='string'?new TextEncoder().encode(data).length:data.byteLength;
+  if(!Number.isSafeInteger(bytes)||bytes<1)throw Error('Tệp rỗng hoặc không rõ dung lượng.');
+  const id=crypto.randomUUID(),now=Date.now();
+  const sql=q=>env.DB.prepare(q);
+  await sql('CREATE TABLE IF NOT EXISTS r2_inflight (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, expires INTEGER NOT NULL)').run();
+  await sql('DELETE FROM r2_inflight WHERE expires < ?').bind(now).run();
+  await sql('INSERT INTO r2_inflight(id,bytes,expires) VALUES (?,?,?)').bind(id,bytes,now+900000).run();
+  try{
+    const pending=await sql('SELECT SUM(bytes) AS total FROM r2_inflight').first();
+    if(!Number.isSafeInteger(pending?.total)||pending.total<bytes)throw Error('Không xác minh được dung lượng đang ghi.');
+    const current=await bucketInventory(env);
+    if(current+pending.total>Math.floor(R2_QUOTA_BYTES*R2_HARD_STOP_PCT/100)){
+      throw Object.assign(Error('Chạm ngưỡng 95% kho R2 dùng chung. Chưa lưu tệp mới.'),{code:'STORAGE_QUOTA_95'});
+    }
+    if(Date.now()-now>600000)throw Error('Phiên giữ chỗ R2 quá hạn.');
+    const out=await env.FILES.put(key,data,opts);
+    if(key.startsWith('backups/')&&typeof data==='string'){
+      const check=await env.FILES.get(key);
+      if(!check||await check.text()!==data)throw Error('Không xác minh được bản sao lưu trên R2.');
+    }
+    return out;
+  }finally{
+    try{await sql('DELETE FROM r2_inflight WHERE id=?').bind(id).run();}catch(_){/* expires automatically on next cleanup */}
+  }
+}

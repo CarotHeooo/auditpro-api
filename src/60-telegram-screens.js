@@ -233,7 +233,7 @@ async function createSnapshotBackup(env, account, note) {
   }
   const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
   const r2Key = `backups/${account.id}/${id}.json`;
-  await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+  await guardedBucketPut(env,r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
   await env.DB.prepare(
     'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(id, account.id, 4, checksum, recordCount, r2Key, String(note || 'Tạo từ Telegram').slice(0, 200), now).run();
@@ -272,7 +272,7 @@ async function handleTelegramFile(env, account, msg, chatId) {
     return true;
   }
   const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
-  await env.FILES.put(key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
+  await guardedBucketPut(env,key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
   const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
   await createRecord(env, account, 'documents', {
     id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
