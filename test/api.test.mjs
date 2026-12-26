@@ -40,7 +40,7 @@ function createMockFiles() {
     async list({ prefix = '' } = {}) {
       const objects = [];
       for (const key of map.keys()) {
-        if (key.startsWith(prefix)) objects.push({ key });
+        if (key.startsWith(prefix)) objects.push({key,size:Buffer.byteLength(map.get(key).body)});
       }
       return { objects, truncated: false };
     },
@@ -336,4 +336,43 @@ test('Cloud storage: SHA-256 verify, dedup ref_count, locked period 409, usage &
   const ug = await h.call('GET', '/api/storage/usage', { token });
   assert.equal(ug.status, 200);
   assert.equal(ug.data.usage.r2.total_bytes, 0);
+});
+
+test('Sync: reject force, duplicate keys and future or stale revisions',async()=>{
+  const h=createHarness(),{token}=await h.bootstrapAndLogin();
+  const send=items=>h.call('POST','/api/sync/push',{token,body:{items}});
+  const row={store:'audits',id:'a',data:{id:'a',title:'A'}};
+  const first=await send([row]);assert.equal(first.data.upserted,1);
+  const changed={...row,data:{id:'a',title:'B'}};
+  const future=new Date(Date.now()+60000).toISOString();
+  const res=await send([{...changed,base_updated_at:future}]);
+  assert.equal(res.data.upserted,0);
+  assert.equal((await send([{...changed,force:true}])).status,400);
+  assert.equal((await send([changed,changed])).status,400);
+  const read=async()=> (await h.call('GET','/api/sync/pull',{token})).data.items[0].data.title;
+  assert.equal(await read(),'A');
+  changed.base_updated_at=first.data.server_time;
+  const writes=await Promise.all([send([changed]),send([changed])]);
+  assert.deepEqual(writes.map(x=>x.data.upserted).sort(),[0,1]);
+  assert.equal(await read(),'B');
+});
+
+test('Shared quota applies to backups and evidence across tenants, including paginated legacy objects',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ let size=9500000000;
+ h.env.FILES.list=async({prefix,cursor}={})=>prefix?{objects:[],truncated:false}:cursor?
+    {objects:[{key:'other',size}],truncated:false}:{objects:[],truncated:true,cursor:'next'};
+ const backup=()=>h.call('POST','/api/backup',{token,body:{audits:[],findings:[]}});
+ const file=()=>h.call('POST','/api/files/upload',{token,body:{name:'a.txt',contentType:'text/plain',base64:btoa('sample')}});
+ assert.equal((await backup()).status,507);
+ assert.equal((await file()).status,507);
+ assert.equal((await h.call('GET','/api/storage/usage',{token})).data.usage.r2.shared_pct,95);
+ assert.equal(h.FILES._map.size,0);
+ assert.equal(h.DB._db.prepare('SELECT count(*) AS n FROM r2_inflight').get().n,0);
+ size=9499999994;
+ assert.equal((await file()).status,201);
+ size=0;
+ const b=await backup();assert.equal(b.status,201);
+ const check=await h.call('GET','/api/backup/'+b.data.id,{token});
+ assert.equal(check.data.checksum_sha256,b.data.checksum_sha256);
 });
