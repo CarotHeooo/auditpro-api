@@ -1,5 +1,5 @@
 
-const ALLOWED_PRAGMA_TABLES = new Set(['accounts', 'sessions', 'records', 'backups', 'sync_log', 'blobs', 'telegram_links', 'telegram_link_codes', 'ai_usage', 'audit_logs', 'settings', 'sync_meta']);
+const ALLOWED_PRAGMA_TABLES = new Set(['accounts', 'sessions', 'records', 'backups', 'sync_log', 'blobs', 'telegram_links', 'telegram_link_codes', 'ai_usage', 'audit_logs', 'settings', 'sync_meta', 'cloud_files']);
 async function tableColumns(env, table) {
   const t = String(table || '').trim();
   if (!ALLOWED_PRAGMA_TABLES.has(t)) throw new Error('Invalid table name for PRAGMA table_info');
@@ -69,6 +69,25 @@ async function ensureSchema(env) {
         await env.DB.prepare("ALTER TABLE sync_log ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy'").run();
       }
 
+      const cloudFileCols = await tableColumns(env, 'cloud_files');
+      if (!cloudFileCols.length) {
+        await env.DB.prepare(`CREATE TABLE cloud_files (
+          key TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          category TEXT NOT NULL DEFAULT 'evidence',
+          sha256 TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          ref_count INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL)`).run();
+      }
+      await env.DB.batch([
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_cloud_files_account_sha ON cloud_files(account_id, sha256)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_cloud_files_account_cat ON cloud_files(account_id, category)'),
+      ]);
+
       await env.DB.batch([
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_store_updated ON records(account_id, store, updated_at)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_audit ON records(account_id, audit_id, deleted)'),
@@ -96,4 +115,120 @@ async function writeLog(env, accountId, action, detail) {
     await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
       .bind(String(accountId || 'legacy'), String(action), String(detail || '').slice(0, 500), nowISO()).run();
   } catch (_) {}
+}
+
+// ---------- Cloud Storage Quota, SHA-256 & Dedup (v2.4.21) ----------
+async function sha256BytesHex(bin) {
+  const bytes = bin instanceof Uint8Array ? bin : new Uint8Array(bin || 0);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function classifyR2Category(key, ext) {
+  const k = String(key || '').toLowerCase();
+  const e = String(ext || '').toLowerCase();
+  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /_accounting_[\w-]+\.json$/i.test(k)) return 'backup';
+  if (['.pdf', '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'].includes(e)) return 'docs';
+  return 'evidence';
+}
+
+function storageLevel(pct) {
+  const p = Number(pct) || 0;
+  if (p >= R2_HARD_STOP_PCT) return 'block95';
+  if (p >= R2_WARN_85_PCT) return 'warn85';
+  if (p >= R2_WARN_70_PCT) return 'warn70';
+  return 'ok';
+}
+
+async function computeStorageUsage(env, accountId) {
+  let evidenceBytes = 0;
+  let docsBytes = 0;
+  let backupBytes = 0;
+  let fileCount = 0;
+  let dedupSavedBytes = 0;
+  let seenFromMeta = new Set();
+  try {
+    const cf = await env.DB.prepare(
+      'SELECT key, category, size_bytes, ref_count FROM cloud_files WHERE account_id = ?'
+    ).bind(accountId).all();
+    for (const r of (cf.results || [])) {
+      const sz = Number(r.size_bytes) || 0;
+      const rc = Math.max(1, Number(r.ref_count) || 1);
+      seenFromMeta.add(String(r.key));
+      fileCount++;
+      if (rc > 1) dedupSavedBytes += sz * (rc - 1);
+      if (r.category === 'backup') backupBytes += sz;
+      else if (r.category === 'docs') docsBytes += sz;
+      else evidenceBytes += sz;
+    }
+  } catch (_) {}
+  // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
+  for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`]) {
+    let cursor;
+    let pages = 0;
+    do {
+      const listed = await env.FILES.list({ prefix, limit: 500, cursor });
+      for (const obj of (listed && Array.isArray(listed.objects) ? listed.objects : [])) {
+        const k = String(obj.key || '');
+        if (seenFromMeta.has(k)) continue;
+        const sz = Number(obj.size) || 0;
+        const dot = k.lastIndexOf('.');
+        const cat = classifyR2Category(k, dot >= 0 ? k.slice(dot) : '');
+        fileCount++;
+        if (cat === 'backup') backupBytes += sz;
+        else if (cat === 'docs') docsBytes += sz;
+        else evidenceBytes += sz;
+      }
+      cursor = listed && listed.truncated ? listed.cursor : undefined;
+      pages++;
+    } while (cursor && pages < 4);
+  }
+  const totalR2 = evidenceBytes + docsBytes + backupBytes;
+  const r2Pct = Math.round((totalR2 / R2_QUOTA_BYTES) * 1000) / 10;
+
+  let recCount = 0;
+  let bakCount = 0;
+  let approxD1Bytes = 0;
+  try {
+    const rc = await env.DB.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(payload)), 0) AS b FROM records WHERE account_id = ?').bind(accountId).first();
+    recCount = Number(rc && rc.c) || 0;
+    approxD1Bytes += Number(rc && rc.b) || 0;
+    const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(accountId).first();
+    bakCount = Number(bc && bc.c) || 0;
+    approxD1Bytes += bakCount * 512;
+  } catch (_) {}
+  const d1Pct = Math.round((approxD1Bytes / D1_QUOTA_BYTES) * 1000) / 10;
+
+  return {
+    r2: {
+      total_bytes: totalR2,
+      quota_bytes: R2_QUOTA_BYTES,
+      pct: r2Pct,
+      level: storageLevel(r2Pct),
+      evidence_bytes: evidenceBytes,
+      evidence_quota_bytes: R2_CAT_EVIDENCE_BYTES,
+      docs_bytes: docsBytes,
+      docs_quota_bytes: R2_CAT_DOCS_BYTES,
+      backup_bytes: backupBytes,
+      backup_quota_bytes: R2_CAT_BACKUP_BYTES,
+      count: fileCount,
+      dedup_saved_bytes: dedupSavedBytes,
+      upload_blocked: r2Pct >= R2_HARD_STOP_PCT,
+    },
+    d1: {
+      records_count: recCount,
+      backups_count: bakCount,
+      approx_bytes: approxD1Bytes,
+      quota_bytes: D1_QUOTA_BYTES,
+      pct: d1Pct,
+      level: storageLevel(d1Pct),
+    },
+    warnings: [
+      r2Pct >= R2_HARD_STOP_PCT ? `R2 đã đạt ${r2Pct}% (≥95%) — tạm khóa tải lên mới để giữ gói $0.` :
+      r2Pct >= R2_WARN_85_PCT ? `Cảnh báo: R2 đã dùng ${r2Pct}% (≥85%). Nên dọn bớt bản sao lưu cũ.` :
+      r2Pct >= R2_WARN_70_PCT ? `Lưu ý: R2 đã dùng ${r2Pct}% (≥70%).` : '',
+      d1Pct >= R2_WARN_85_PCT ? `Cảnh báo: D1 đã dùng ~${d1Pct}% hạn mức 500 MB/DB.` :
+      d1Pct >= R2_WARN_70_PCT ? `Lưu ý: D1 đã dùng ~${d1Pct}% hạn mức 500 MB/DB.` : '',
+    ].filter(Boolean),
+  };
 }

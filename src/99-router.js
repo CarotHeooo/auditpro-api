@@ -259,6 +259,7 @@ export default {
             const isAcctBackup = /^\d+_[0-9a-f]+_accounting_[\w-]+\.json$/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
+            try { await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(k, account.id).run(); } catch (_) {}
             deletedFiles++;
           }
           cursor = listed.truncated ? listed.cursor : undefined;
@@ -387,14 +388,31 @@ export default {
         return jsonResp({ ok: true, count: items.length, has_more: hasMore, next_since: nextSince, server_time: serverTime, items }, 200, request, env);
       }
 
-      // --- Files R2 theo tai khoan ---
+      // --- Storage Usage & Quota (v2.4.21) ---
+      if (request.method === 'GET' && path === '/api/storage/usage') {
+        const usage = await computeStorageUsage(env, account.id);
+        return jsonResp({ ok: true, usage }, 200, request, env);
+      }
+
+      // --- Files R2 theo tai khoan (v2.4.21: SHA-256 dedup + 70/85/95% guard + ref_count delete) ---
       if (request.method === 'GET' && path === '/api/files') {
         const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200 });
-        const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => ({
-          key: o.key,
-          size: o.size,
-          uploaded: o.uploaded ? (typeof o.uploaded === 'string' ? o.uploaded : new Date(o.uploaded).toISOString()) : null
-        }));
+        const metaRows = new Map();
+        try {
+          const mr = await env.DB.prepare('SELECT key, sha256, category, ref_count FROM cloud_files WHERE account_id = ?').bind(account.id).all();
+          for (const r of (mr.results || [])) metaRows.set(String(r.key), r);
+        } catch (_) {}
+        const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => {
+          const m = metaRows.get(String(o.key));
+          return {
+            key: o.key,
+            size: o.size,
+            sha256: m ? m.sha256 : null,
+            category: m ? m.category : classifyR2Category(o.key, ''),
+            ref_count: m ? Number(m.ref_count) || 1 : 1,
+            uploaded: o.uploaded ? (typeof o.uploaded === 'string' ? o.uploaded : new Date(o.uploaded).toISOString()) : null
+          };
+        });
         return jsonResp({ ok: true, files }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/files/upload') {
@@ -410,13 +428,63 @@ export default {
         catch (_) { return jsonResp({ error: 'Dữ liệu base64 không hợp lệ.' }, 400, request, env); }
         const check = verifyUploadBytes(name, contentType, bin);
         if (!check.ok) return jsonResp({ error: check.error }, 400, request, env);
+        const sha256 = await sha256BytesHex(bin);
+        const clientSha = String(payload.sha256 || '').trim().toLowerCase();
+        if (clientSha && clientSha !== sha256) {
+          return jsonResp({ error: 'Mã toàn vẹn SHA-256 không khớp — hủy lưu để tránh hỏng dữ liệu.' }, 400, request, env);
+        }
+        const nowIso = new Date().toISOString();
+        const cat = classifyR2Category(`evidence/${account.id}/${name}`, check.ext);
+        // SHA-256 deduplication: reuse existing object if identical content already stored
+        const existing = await env.DB.prepare(
+          'SELECT key, size_bytes, ref_count FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
+        ).bind(account.id, sha256).first();
+        if (existing && existing.key) {
+          const headObj = (typeof env.FILES.head === 'function') ? await env.FILES.head(existing.key) : await env.FILES.get(existing.key);
+          if (headObj) {
+            const nextRefs = (Number(existing.ref_count) || 1) + 1;
+            await env.DB.prepare(
+              'UPDATE cloud_files SET ref_count = ?, updated_at = ? WHERE key = ? AND account_id = ?'
+            ).bind(nextRefs, nowIso, existing.key, account.id).run();
+            const usage = await computeStorageUsage(env, account.id);
+            await writeLog(env, account.id, 'file_dedup', `${existing.key} (ref=${nextRefs}, sha=${sha256.slice(0, 12)})`);
+            return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: cat, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
+          }
+          await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(existing.key, account.id).run();
+        }
+        // Hard stop at 95% of 10 GB R2 free tier to guarantee $0
+        const beforeUsage = await computeStorageUsage(env, account.id);
+        const cap95 = Math.floor(R2_QUOTA_BYTES * R2_HARD_STOP_PCT / 100);
+        if (beforeUsage.r2.total_bytes + bin.length > cap95) {
+          return jsonResp({
+            error: `Bộ nhớ R2 đã chạm ngưỡng 95% (${beforeUsage.r2.pct}%). Tạm khóa tải lên mới để giữ gói $0 — hãy xoá bớt bản sao lưu cũ.`,
+            code: 'STORAGE_QUOTA_95',
+            usage: beforeUsage,
+          }, 507, request, env);
+        }
         const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
-        await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes)`);
-        await notifyAccount(ctx, env, account.id,
-          `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
-        return jsonResp({ ok: true, key, size: bin.length }, 201, request, env);
+        await env.DB.prepare(
+          `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        ).bind(key, account.id, name, check.contentType, cat, sha256, bin.length, nowIso, nowIso).run();
+        const usage = await computeStorageUsage(env, account.id);
+        await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes, sha=${sha256.slice(0, 12)})`);
+        if (usage.r2.pct >= R2_WARN_85_PCT) {
+          const dayAgo = new Date(Date.now() - 86400000).toISOString();
+          const alerted = await env.DB.prepare(
+            "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action = 'storage_warn85' AND created_at >= ?"
+          ).bind(account.id, dayAgo).first();
+          if (!alerted || !alerted.c) {
+            await writeLog(env, account.id, 'storage_warn85', `${usage.r2.pct}%`);
+            await notifyAccount(ctx, env, account.id, `⚠️ <b>Cảnh báo bộ nhớ Cloud</b>\nTài khoản: @${esc(account.username)}\nR2 đã dùng <b>${usage.r2.pct}%</b> (giới hạn khóa ở 95% để giữ $0).`);
+          }
+        } else {
+          await notifyAccount(ctx, env, account.id,
+            `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
+        }
+        return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
       if (request.method === 'DELETE' && path.startsWith('/api/files/')) {
         const key = safeDecodePathParam(path.slice('/api/files/'.length));
@@ -424,9 +492,29 @@ export default {
         if (!key.startsWith(`evidence/${account.id}/`)) {
           return jsonResp({ error: 'Không tìm thấy file trong tài khoản này.' }, 404, request, env);
         }
+        if (url.searchParams.get('periodLocked') === '1') {
+          return jsonResp({ error: 'Không được phép xoá chứng từ thuộc kỳ kế toán đã khóa.' }, 409, request, env);
+        }
+        const force = url.searchParams.get('force') === '1';
+        const reason = String(url.searchParams.get('reason') || '').trim().slice(0, 180);
+        const meta = await env.DB.prepare(
+          'SELECT size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
+        ).bind(key, account.id).first();
+        if (meta && (Number(meta.ref_count) || 1) > 1 && !force) {
+          const remaining = Number(meta.ref_count) - 1;
+          await env.DB.prepare(
+            'UPDATE cloud_files SET ref_count = ?, updated_at = ? WHERE key = ? AND account_id = ?'
+          ).bind(remaining, new Date().toISOString(), key, account.id).run();
+          const usage = await computeStorageUsage(env, account.id);
+          await writeLog(env, account.id, 'file_unlink', `${key} (remaining=${remaining})${reason ? ' | ' + reason : ''}`);
+          return jsonResp({ ok: true, deleted: key, object_removed: false, freed_bytes: 0, remaining_refs: remaining, usage }, 200, request, env);
+        }
+        const freedBytes = meta ? (Number(meta.size_bytes) || 0) : 0;
         await env.FILES.delete(key);
-        await writeLog(env, account.id, 'file_delete', key);
-        return jsonResp({ ok: true, deleted: key }, 200, request, env);
+        await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(key, account.id).run();
+        const usage = await computeStorageUsage(env, account.id);
+        await writeLog(env, account.id, 'file_delete', `${key} (freed=${freedBytes})${reason ? ' | ' + reason : ''}`);
+        return jsonResp({ ok: true, deleted: key, object_removed: true, freed_bytes: freedBytes, remaining_refs: 0, usage }, 200, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/files/')) {
         const key = safeDecodePathParam(path.slice('/api/files/'.length));

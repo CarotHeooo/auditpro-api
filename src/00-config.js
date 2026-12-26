@@ -6,7 +6,7 @@
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.20';
+const VERSION = '2.4.21';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -15,6 +15,14 @@ const ALLOWED_STORES = new Set([
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const R2_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB-month free tier
+const R2_HARD_STOP_PCT = 95; // Chặn upload mới ở 95% (9,5 GB) để giữ cứng $0
+const R2_WARN_70_PCT = 70;
+const R2_WARN_85_PCT = 85;
+const R2_CAT_EVIDENCE_BYTES = 7 * 1024 * 1024 * 1024;
+const R2_CAT_DOCS_BYTES = 1 * 1024 * 1024 * 1024;
+const R2_CAT_BACKUP_BYTES = Math.floor(1.5 * 1024 * 1024 * 1024);
+const D1_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MB / DB free tier
 const SESSION_DAYS = 14;
 const PBKDF2_ITERATIONS = 100000; // Cloudflare Workers cap PBKDF2 at 100000 iterations
 const _schemaReadyDbs = new WeakSet();
