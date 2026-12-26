@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.20 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.22 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.21';
+const VERSION = '2.4.22';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -15,8 +15,8 @@ const ALLOWED_STORES = new Set([
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const R2_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB-month free tier
-const R2_HARD_STOP_PCT = 95; // Chặn upload mới ở 95% (9,5 GB) để giữ cứng $0
+const R2_QUOTA_BYTES = 10000000000; // 10 GB, shared bucket target, not a billing guarantee
+const R2_HARD_STOP_PCT = 95; // Chặn upload mới ở 95% (9,5 GB) cho kho dùng chung
 const R2_WARN_70_PCT = 70;
 const R2_WARN_85_PCT = 85;
 const R2_CAT_EVIDENCE_BYTES = 7 * 1024 * 1024 * 1024;
@@ -362,6 +362,50 @@ async function computeStorageUsage(env, accountId) {
       d1Pct >= R2_WARN_70_PCT ? `Lưu ý: D1 đã dùng ~${d1Pct}% hạn mức 500 MB/DB.` : '',
     ].filter(Boolean),
   };
+}
+
+// Count the whole bound bucket, including legacy files and Telegram, without exposing keys.
+async function bucketInventory(env){
+  let bytes=0,cursor;
+  for(let page=0;page<40;page++){
+    const part=await env.FILES.list({limit:1000,cursor});
+    for(const file of part.objects){
+      if(!Number.isSafeInteger(file.size)||file.size<0)throw Error('Không đọc được dung lượng R2.');
+      bytes+=file.size;
+    }
+    if(!part.truncated)return bytes;
+    if(!part.cursor||part.cursor===cursor)break;
+    cursor=part.cursor;
+  }
+  throw Error('Chưa kiểm kê đủ dung lượng R2.');
+}
+// Reserve before listing: another upload is either still reserved or already visible in R2.
+// A completed upload can be counted twice briefly, which is safer than overbooking.
+async function guardedBucketPut(env,key,data,opts){
+  const bytes=typeof data==='string'?new TextEncoder().encode(data).length:data.byteLength;
+  if(!Number.isSafeInteger(bytes)||bytes<1)throw Error('Tệp rỗng hoặc không rõ dung lượng.');
+  const id=crypto.randomUUID(),now=Date.now();
+  const sql=q=>env.DB.prepare(q);
+  await sql('CREATE TABLE IF NOT EXISTS r2_inflight (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, expires INTEGER NOT NULL)').run();
+  await sql('DELETE FROM r2_inflight WHERE expires < ?').bind(now).run();
+  await sql('INSERT INTO r2_inflight(id,bytes,expires) VALUES (?,?,?)').bind(id,bytes,now+900000).run();
+  try{
+    const pending=await sql('SELECT SUM(bytes) AS total FROM r2_inflight').first();
+    if(!Number.isSafeInteger(pending?.total)||pending.total<bytes)throw Error('Không xác minh được dung lượng đang ghi.');
+    const current=await bucketInventory(env);
+    if(current+pending.total>Math.floor(R2_QUOTA_BYTES*R2_HARD_STOP_PCT/100)){
+      throw Object.assign(Error('Chạm ngưỡng 95% kho R2 dùng chung. Chưa lưu tệp mới.'),{code:'STORAGE_QUOTA_95'});
+    }
+    if(Date.now()-now>600000)throw Error('Phiên giữ chỗ R2 quá hạn.');
+    const out=await env.FILES.put(key,data,opts);
+    if(key.startsWith('backups/')&&typeof data==='string'){
+      const check=await env.FILES.get(key);
+      if(!check||await check.text()!==data)throw Error('Không xác minh được bản sao lưu trên R2.');
+    }
+    return out;
+  }finally{
+    try{await sql('DELETE FROM r2_inflight WHERE id=?').bind(id).run();}catch(_){/* expires automatically on next cleanup */}
+  }
 }
 
 const AI_RATE_LIMIT_PER_MIN = 15;
@@ -891,7 +935,7 @@ async function createSnapshotBackup(env, account, note) {
   }
   const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
   const r2Key = `backups/${account.id}/${id}.json`;
-  await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+  await guardedBucketPut(env,r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
   await env.DB.prepare(
     'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(id, account.id, 4, checksum, recordCount, r2Key, String(note || 'Tạo từ Telegram').slice(0, 200), now).run();
@@ -930,7 +974,7 @@ async function handleTelegramFile(env, account, msg, chatId) {
     return true;
   }
   const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
-  await env.FILES.put(key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
+  await guardedBucketPut(env,key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
   const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
   await createRecord(env, account, 'documents', {
     id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
@@ -2150,9 +2194,9 @@ export default {
         const serialized = JSON.stringify(clean);
         const checksum = await sha256Hex(serialized);
         const now = nowISO();
-        const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}`;
+        const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${account.id.slice(-6)}_${randomToken(4)}`;
         const r2Key = `backups/${account.id}/${id}.json`;
-        await env.FILES.put(r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+        await guardedBucketPut(env,r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
         await env.DB.prepare(
           'INSERT INTO backups (id, account_id, schema_version, checksum_sha256, record_count, r2_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
         ).bind(id, account.id, Number(body.schema_version) || 4, checksum, recordCount, r2Key,
@@ -2242,14 +2286,24 @@ export default {
         const items = body && Array.isArray(body.items) ? body.items : [];
         if (!items.length) return jsonResp({ ok: true, upserted: 0, conflicts: [], server_time: nowISO() }, 200, request, env);
         if (items.length > 500) return jsonResp({ error: 'Mỗi lượt đồng bộ tối đa 500 bản ghi.' }, 400, request, env);
+        const keys=new Set();
         // T3: Kiểm tra toàn bộ bản ghi trước khi ghi DB để tránh ghi dở dang
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
           if (!it || !ALLOWED_STORES.has(it.store) || !it.id) {
             return jsonResp({ error: `Bản ghi #${i + 1}: store hoặc id không hợp lệ (${it && it.store}/${it && it.id}). Chưa ghi bản ghi nào.` }, 400, request, env);
           }
+          const key=JSON.stringify([it.store,String(it.id)]);
+          if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
+          keys.add(key);
         }
-        const now = nowISO(); const stmts = []; const conflicts = [];
+        // Never issue the same revision twice, including two writes in one millisecond.
+        const tick=Date.now();
+        const now=new Date(Math.max(tick,...items.map(it=>{
+          const base=Date.parse(it.base_updated_at);
+          return base>=tick&&base<=tick+1000?base+1:tick;
+        }))).toISOString();
+        const stmts = []; const conflicts = [];
         for (const it of items) {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
           // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
@@ -2260,22 +2314,14 @@ export default {
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
           const upRes = await env.DB.prepare(
-            it.force
-              ? `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(account_id, store, id) DO UPDATE SET
-                   audit_id = excluded.audit_id, data = excluded.data,
-                   updated_at = excluded.updated_at, deleted = excluded.deleted`
-              : `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
+            `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
                  VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, store, id) DO UPDATE SET
                    audit_id = excluded.audit_id, data = excluded.data,
                    updated_at = excluded.updated_at, deleted = excluded.deleted
-                 WHERE ? <> '' AND records.updated_at <= ?`
+                 WHERE ? <> '' AND records.updated_at = ?`
           ).bind(
-            ...(it.force
-              ? [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted]
-              : [account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt])
+            account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt
           ).run();
           const changed = Number((upRes && upRes.meta && upRes.meta.changes) || 0);
           if (changed > 0) {
@@ -2335,6 +2381,9 @@ export default {
       // --- Storage Usage & Quota (v2.4.21) ---
       if (request.method === 'GET' && path === '/api/storage/usage') {
         const usage = await computeStorageUsage(env, account.id);
+        const used=await bucketInventory(env);
+        usage.r2.shared_pct=Math.round(used/R2_QUOTA_BYTES*1000)/10;
+        usage.r2.upload_blocked ||= used>=Math.floor(R2_QUOTA_BYTES*R2_HARD_STOP_PCT/100);
         return jsonResp({ ok: true, usage }, 200, request, env);
       }
 
@@ -2401,14 +2450,14 @@ export default {
         const cap95 = Math.floor(R2_QUOTA_BYTES * R2_HARD_STOP_PCT / 100);
         if (beforeUsage.r2.total_bytes + bin.length > cap95) {
           return jsonResp({
-            error: `Bộ nhớ R2 đã chạm ngưỡng 95% (${beforeUsage.r2.pct}%). Tạm khóa tải lên mới để giữ gói $0 — hãy xoá bớt bản sao lưu cũ.`,
+            error: `Bộ nhớ R2 đã chạm ngưỡng 95% (${beforeUsage.r2.pct}%). Tạm khóa tải lên mới theo giới hạn đã cấu hình — hãy xoá bớt bản sao lưu cũ.`,
             code: 'STORAGE_QUOTA_95',
             usage: beforeUsage,
           }, 507, request, env);
         }
         const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
-        await env.FILES.put(key, bin, { httpMetadata: { contentType: check.contentType } });
+        await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
         await env.DB.prepare(
           `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
@@ -2424,9 +2473,9 @@ export default {
             await writeLog(env, account.id, 'storage_warn85', `${usage.r2.pct}%`);
             await notifyAccount(ctx, env, account.id, `⚠️ <b>Cảnh báo bộ nhớ Cloud</b>\nTài khoản: @${esc(account.username)}\nR2 đã dùng <b>${usage.r2.pct}%</b> (giới hạn khóa ở 95% để giữ $0).`);
           }
-        } else if (body && body.notifyTelegram === true) {
+        } else {
           await notifyAccount(ctx, env, account.id,
-            `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n${esc(name)}`);
+            `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
         }
         return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
@@ -2585,6 +2634,7 @@ export default {
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
     } catch (err) {
+      if(err?.code==='STORAGE_QUOTA_95')return jsonResp({error:err.message,code:err.code},507,request,env);
       console.error('Worker API error:', err && err.stack ? err.stack : err);
       return jsonResp({ error: 'Lỗi server nội bộ. Vui lòng thử lại sau.', code: 'INTERNAL_ERROR' }, 500, request, env);
     }
