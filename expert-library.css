@@ -1,12 +1,12 @@
 #expertLib{margin-top:22px;border-top:1px solid rgba(148,163,184,.3);padding-top:14px}
 .lib-tabs{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}
-.lib-tab{border:1px solid #4a6b52;background:#01273f;color:#4a6b52;border-radius:999px;padding:9px 12px;font-weight:700;font-size:13px}
-.lib-tab.active{background:#4a6b52;color:#01273f;border:0}
+.lib-tab{border:1px solid #c2d3dc;background:#01273f;color:#c2d3dc;border-radius:999px;padding:9px 12px;font-weight:700;font-size:16px}
+.lib-tab.active{background:#c2d3dc;color:#01273f;border:0}
 .lib-row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
-.lib-row input,.lib-row select{flex:1;min-width:130px;box-sizing:border-box;border-radius:11px;border:1px solid #4a6b52;background:#01273f;color:#4a6b52;padding:11px;font-size:14px}
-.lib-law{background:#01273f;border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:12px;margin:9px 0;font-size:14px;line-height:1.45}
-.lib-note{font-size:13px;color:#c2d3dc;margin-top:6px;line-height:1.5}
+.lib-row input,.lib-row select{flex:1;min-width:130px;box-sizing:border-box;border-radius:11px;border:1px solid #c2d3dc;background:#01273f;color:#c2d3dc;padding:11px;font-size:16px}
+.lib-law{background:#01273f;border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:12px;margin:9px 0;font-size:16px;line-height:1.45}
+.lib-note{font-size:16px;color:#c2d3dc;margin-top:6px;line-height:1.5}
 .lib-calc{background:#01273f;border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:12px;margin:10px 0}
-.lib-calc button{border:0;background:#4a6b52;color:#fff;border-radius:10px;padding:10px 16px;font-weight:800}
+.lib-calc button{border:0;background:#c2d3dc;color:#fff;border-radius:10px;padding:10px 16px;font-weight:800}
 .lib-out{font-size:13.5px;color:#c2d3dc;margin-top:9px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
 .expert-case small{color:#c2d3dc;line-height:1.4}

@@ -1,38 +1,40 @@
 /* ==========================================================================
-   AuditPro Unified Calm Theme (v11.10)
-   Chỉ đổi giao diện, giữ nguyên 100% chức năng, dữ liệu, API, nghiệp vụ.
-   DÙNG CHUNG 1 HỆ BIẾN & 1 BỘ CLASS CHO CẢ 2 TAB KIỂM TOÁN & KẾ TOÁN.
-   Cấm đỏ / cam / vàng / vàng đồng / hổ phách / neon ở mọi vị trí.
+   AuditPro Swiss Minimalist Theme (v12.00)
+   Xanh Dương Lợt & Trắng Sứ — Tối giản, sang trọng, sắc nét.
+   KHÔNG dùng wildcard *:not(#ap-x). KHÔNG có đỏ / cam / vàng / vàng đồng / nâu.
+   Dùng chung 1 hệ biến & 1 bộ khung cho cả 2 tab Kiểm Toán và Kế Toán.
    ========================================================================== */
 
 :root {
-  color-scheme: light !important;
+  color-scheme: light only !important;
 
-  /* 15 BIẾN MÀU BẮT BUỘC */
-  --primary: #c2d3dc;
-  --primary-dark: #c2d3dc;
-  --bg: #01273f;
-  --surface: #01273f;
-  --text: #c2d3dc;
-  --text-muted: #c2d3dc;
-  --border: #4a6b52;
-  --selected: #c2d3dc;
-  --icon-bg: #01273f;
+  /* Bảng màu Swiss Minimalist */
+  --primary: #1E4E6E;
+  --primary-dark: #153952;
+  --bg: #F4F7FA;
+  --surface: #FFFFFF;
+  --text: #1B2A38;
+  --text-muted: #526577;
+  --border: #D9E4EC;
+  --selected: #E3EEF5;
+  --icon-bg: #EAF2F7;
   --accent: #5B6B73;
   --warning: #6B5B73;
-  --warning-bg: #E4DEE8;
+  --warning-bg: #ECE8EF;
   --danger: #5C374C;
-  --danger-bg: #E8DCE2;
+  --danger-bg: #F0E7EC;
   --success: #1E7A5A;
 
-  /* Ánh xạ toàn bộ biến cũ trong css-main / design-system / accounting-pro / smart-scan */
+  /* Ánh xạ toàn bộ biến cũ trong các file CSS nền */
   --bg-page: var(--bg);
   --bg-card: var(--surface);
   --bg-elevated: var(--selected);
   --bg-surface: var(--surface);
   --bg-subtle: var(--icon-bg);
   --surface-2: var(--bg);
+  --surface-3: var(--icon-bg);
   --card: var(--surface);
+  --panel: var(--surface);
   --border-subtle: var(--border);
   --border-strong: var(--border);
   --text-main: var(--text);
@@ -57,94 +59,97 @@
   --ap-text: var(--text);
   --ap-muted: var(--text-muted);
 
-  /* Typography & layout dùng chung */
+  /* Typography & layout */
   --font-serif: "Lora", Georgia, "Times New Roman", serif;
   --font-sans: "Be Vietnam Pro", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --radius-sm: 10px;
   --radius: 12px;
   --radius-lg: 14px;
-  --shadow-soft: 0 1px 6px rgba(6, 78, 59, 0.05);
+  --shadow-soft: 0 2px 10px rgba(27, 42, 56, 0.05);
   --sidebar-w: 240px;
   --sidebar-rail-w: 72px;
 }
 
-/* ==================== KHÓA LIGHT MODE (CHỐNG IOS DARK MODE) ==================== */
+/* Khóa chế độ sáng dịu chống đảo màu iOS Safari */
+@media (prefers-color-scheme: dark) {
+  :root, html, body {
+    color-scheme: light only !important;
+    --bg: #F4F7FA !important;
+    --surface: #FFFFFF !important;
+    --text: #1B2A38 !important;
+    --text-muted: #526577 !important;
+    --border: #D9E4EC !important;
+    --selected: #E3EEF5 !important;
+    --icon-bg: #EAF2F7 !important;
+    --primary: #1E4E6E !important;
+    --primary-dark: #153952 !important;
+  }
+}
 
-
-/* ==================== GLOBAL BASE ==================== */
+/* ==================== NỀN CHUNG & CHỮ ==================== */
 html, body {
   background: var(--bg) !important;
   color: var(--text) !important;
-  font-family: var(--font-sans) !important;
+  font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.5;
-  overflow-x: clip;
-  overscroll-behavior-x: none;
   -webkit-font-smoothing: antialiased;
+  max-width: 100%;
+  overflow-x: clip;
 }
-
-h1, h2, .page-title, .section-title, .brand-title,
-.ap-acc-hero h2, .ap-acc-hero-title, .auth-gate-brand h2, .em-sb-title {
-  font-family: var(--font-serif) !important;
+h1, h2, h3, .home-title h1, .section-head h2, .ap-acc-hero h2, .ap-acc-hero-title, .auth-gate-brand h2 {
   color: var(--primary) !important;
-  letter-spacing: -0.01em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+a { color: var(--primary); }
+.text-muted, .kpi-label, .kpi-sub, #bookContext, small {
+  color: var(--text-muted) !important;
 }
 
 /* ==================== SIDEBAR CHUNG (DESKTOP & IPAD) ==================== */
 .em-sidebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: var(--sidebar-w);
+  background: var(--primary);
+  color: #FFFFFF;
   display: none;
   flex-direction: column;
-  background: var(--primary) !important;
-  color: var(--surface) !important;
-  border-right: 1px solid var(--primary-dark) !important;
-  padding: 18px 12px 16px;
+  padding: 16px 12px;
+  z-index: 95;
   overflow-y: auto;
-  z-index: 950;
 }
-
 .em-sb-brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 8px 16px;
+  padding: 4px 8px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
   margin-bottom: 10px;
-  border-bottom: 1px solid #4a6b52;
 }
 .em-sb-logo {
-  width: 38px;
-  height: 38px;
-  border-radius: var(--radius-sm);
-  background: rgba(255, 254, 250, 0.12);
-  border: 1px solid #4a6b52;
-  display: flex;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #FFFFFF;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--surface);
+  font-weight: 700;
   flex-shrink: 0;
 }
-.em-sb-title {
-  color: var(--surface) !important;
-  font-size: 19px !important;
-  font-weight: 700;
-  line-height: 1.1;
-}
-.em-sb-sub {
-  font-size: 11.5px;
-  color: rgba(255, 254, 250, 0.72);
-  margin-top: 2px;
-}
-.em-sb-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.em-sb-group-label {
+.em-sb-title { color: #FFFFFF !important; font-size: 15px; font-weight: 700; line-height: 1.2; }
+.em-sb-sub { color: rgba(255, 255, 255, 0.72); font-size: 12px; }
+.em-sb-section {
   font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-weight: 600;
   text-transform: uppercase;
-  color: rgba(255, 254, 250, 0.56);
-  padding: 14px 12px 6px;
+  letter-spacing: 0.05em;
+  color: rgba(255, 255, 255, 0.6);
+  padding: 12px 10px 4px;
 }
 .em-sb-item {
   width: 100%;
@@ -152,82 +157,61 @@ h1, h2, .page-title, .section-title, .brand-title,
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
+  padding: 9px 10px;
   border: 0;
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: rgba(255, 254, 250, 0.88);
-  font-family: var(--font-sans);
+  color: rgba(255, 255, 255, 0.88);
   font-size: 14px;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
-.em-sb-item svg { width: 18px; height: 18px; flex-shrink: 0; }
-.em-sb-item:hover { background: rgba(255, 254, 250, 0.12); color: var(--surface); }
+.em-sb-item:hover { background: rgba(255, 255, 255, 0.1); color: #FFFFFF; }
 .em-sb-item.active {
-  background: var(--selected) !important;
-  color: var(--primary) !important;
-  font-weight: 700;
-}
-.em-sb-item.active svg { color: var(--primary); }
-.em-sb-footer { margin-top: auto; padding-top: 14px; }
-.em-sb-support {
-  width: 100%;
-  background: rgba(255, 254, 250, 0.08);
-  border: 1px solid #4a6b52;
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--surface);
-  cursor: pointer;
-  text-align: left;
-  font-family: var(--font-sans);
-}
-.em-sb-support-ico {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-sm);
-  background: rgba(255, 254, 250, 0.14);
-  color: var(--surface);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.em-sb-support-title { display: block; font-size: 13px; font-weight: 700; color: var(--surface); }
-.em-sb-support-desc { display: block; font-size: 11px; color: rgba(255, 254, 250, 0.72); }
-
-/* ==================== THANH TRÊN CÙNG (DÙNG CHUNG 2 TAB) ==================== */
-.topbar,
-.mode-header,
-header.app-header,
-header {
   background: var(--surface) !important;
+  color: var(--primary) !important;
+  font-weight: 600;
+}
+.em-sb-icon { width: 20px; height: 20px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
+.em-sb-icon svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+.em-sb-footer { margin-top: auto; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.14); }
+.em-sb-kbd {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.85);
+}
+
+/* ==================== THANH TRÊN CÙNG ==================== */
+html body header.app-header,
+html body .app-header {
+  background: rgba(255, 255, 255, 0.96) !important;
   border-bottom: 1px solid var(--border) !important;
   color: var(--text) !important;
-  box-shadow: none !important;
+  box-shadow: 0 1px 4px rgba(27, 42, 56, 0.04) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  z-index: 9999 !important;
 }
 .app-header .hdr-mode-tabs {
   background: var(--bg) !important;
   border: 1px solid var(--border) !important;
   border-radius: 999px !important;
-  padding: 2px;
+  padding: 2px !important;
 }
 .app-header .hdr-mode-tab {
-  background: transparent !important;
   color: var(--text-muted) !important;
-  border: 0 !important;
-  font-weight: 600 !important;
+  background: transparent !important;
   border-radius: 999px !important;
+  font-weight: 600;
+  min-height: 36px;
 }
 .app-header .hdr-mode-tab.active {
-  background: var(--selected) !important;
-  color: var(--primary) !important;
-  font-weight: 700 !important;
-  box-shadow: none !important;
+  background: var(--primary) !important;
+  color: #FFFFFF !important;
 }
 .app-header .hdr-guide-pill,
 .app-header .header-user-pill,
@@ -238,92 +222,46 @@ header {
   border: 1px solid var(--border) !important;
   border-radius: 999px !important;
 }
-.app-header .hdr-avatar {
-  border-color: var(--accent) !important;
-}
 
-/* ==================== HỆ THẺ, KHUNG & NÚT ĐỒNG NHẤT CHO CẢ 2 TAB ==================== */
+/* ==================== THẺ, KHUNG & NÚT ĐỒNG NHẤT 2 TAB ==================== */
+html body #view-dashboard.active,
+html body #view-accounting.active,
+html body .ap-acc-root {
+  background: var(--bg) !important;
+  color: var(--text) !important;
+  color-scheme: light only !important;
+}
 .card,
-.kpi-card,
-.panel,
-.stat-card,
-.section-card,
-.item-card,
-.todo-card,
-.work-item,
-.alert-card,
-.guide-card,
-.guide-step,
-.menu-tile,
-.ap-hero,
-.ap-acc-hero,
-.ap-acc-hero-top,
+.kpi,
+.ap-card,
 .ap-acc-card,
+.ap-acc-hero,
 .ap-acc-kpi,
-.ap-acc-panel,
 .ap-acc-section,
-.ap-acc-toolbar,
-.ap-acc-mod-card,
-.ssa-card,
-.ssa-panel,
-.ssa-action-tile,
-.ssa-record-item,
-.modal-card,
-.sheet-card,
-.dialog-card,
-.finding-card,
-.audit-card,
+.ap-acc-period,
+.work-item,
 .doc-card,
-.cloud-card {
+.audit-card,
+.finding-card,
+.panel,
+#auditDaily,
+#auditScanSummaryCard {
   background: var(--surface) !important;
-  background-image: none !important;
   border: 1px solid var(--border) !important;
   border-radius: var(--radius-lg) !important;
   color: var(--text) !important;
   box-shadow: var(--shadow-soft) !important;
 }
-
-/* Tiêu đề Hero Kế toán & Kiểm toán dùng chung 1 kiểu */
-.ap-acc-hero h1,
-.ap-acc-hero h2,
-.ap-acc-hero .ap-acc-hero-title,
-.ap-acc-section-title,
-.ap-acc-mod-title,
-.menu-tile strong,
-.guide-card h3,
-.guide-step strong,
-.work-title {
-  color: var(--primary) !important;
+.card-title, .kpi-val, .ap-acc-kpi-val, .work-title, #auditDaily .work-title, #auditDaily [data-work] {
+  color: var(--text) !important;
+  opacity: 1 !important;
 }
-.ap-acc-hero p,
-.ap-acc-hero span,
-.ap-acc-kpi-label,
-.ap-acc-mod-sub,
-.menu-tile span,
-.section-desc {
+.kpi-label, .ap-acc-kpi-label, #auditDaily small, #auditDaily summary {
   color: var(--text-muted) !important;
-}
-.ap-acc-kpi-val {
-  color: var(--primary) !important;
-  font-weight: 800 !important;
-}
-.ap-acc-kpi-val.pos { color: var(--success) !important; }
-.ap-acc-kpi-val.warn { color: var(--warning) !important; }
-.ap-acc-kpi-val.neg { color: var(--danger) !important; }
-.ap-acc-badge {
-  background: var(--icon-bg) !important;
-  color: var(--primary) !important;
-  border: 1px solid var(--border) !important;
+  opacity: 1 !important;
 }
 
-/* Ô icon dùng chung */
-.menu-tile-icon {
-  background: var(--icon-bg) !important;
-  color: var(--primary) !important;
-  border: 1px solid var(--border) !important;
-}
-
-/* Hàng nút: 1 nút chính xanh ngọc đậm (#c2d3dc), nút phụ nền kem (#01273f) */
+/* Nút chính xanh dương trầm (#1E4E6E), nút phụ trắng sứ viền mảnh */
 .btn-primary,
 .ap-btn-primary,
 .ssa-btn.primary,
@@ -333,10 +271,11 @@ button.primary,
 #expertFab,
 .ap-acc-hero #expertFab,
 .expert-actions .expert-primary,
-.lib-calc button {
+.lib-calc button,
+#view-dashboard .home-actions .btn-primary {
   background: var(--primary) !important;
   background-image: none !important;
-  color: var(--surface) !important;
+  color: #FFFFFF !important;
   border: 1px solid var(--primary) !important;
   border-radius: var(--radius) !important;
   font-weight: 600 !important;
@@ -347,10 +286,10 @@ button.primary,
 .btn-primary:hover,
 .ap-btn-primary:hover,
 #expertFab:hover,
-.expert-hub-btn:hover,
-button[onclick*="openExpertHub"]:hover {
+#gateLoginSubmitBtn:hover {
   background: var(--primary-dark) !important;
-  color: var(--surface) !important;
+  border-color: var(--primary-dark) !important;
+  color: #FFFFFF !important;
 }
 
 .btn-secondary,
@@ -361,16 +300,12 @@ button[onclick*="openExpertHub"]:hover {
 button.secondary,
 .ap-acc-pill,
 .ap-acc-hero-ledger-btn,
-.ap-acc-ai-hero,
-.ap-acc-ai-btn,
-.ap-acc-hero .ai-btn,
-.ap-ai-banner,
-button.ap-ai-banner,
-.ap-ai-cta,
 .ap-acc-hero button:not(#expertFab),
 .expert-actions button,
 .lib-tab,
-.work-item button[data-pin] {
+#auditTools summary,
+.work-item button[data-pin],
+#auditDaily [data-pin] {
   background: var(--surface) !important;
   background-image: none !important;
   color: var(--primary) !important;
@@ -383,7 +318,10 @@ button.ap-ai-banner,
 }
 .ap-acc-pill.active,
 .ap-acc-hero-ledger-btn.active,
-.lib-tab.active {
+.lib-tab.active,
+.seg-tab.active,
+.ap-tab.active,
+.ap-tabs button.active {
   background: var(--selected) !important;
   color: var(--primary) !important;
   border-color: var(--primary) !important;
@@ -391,514 +329,311 @@ button.ap-ai-banner,
 .btn-danger {
   background: var(--danger-bg) !important;
   color: var(--danger) !important;
-  border: 1px solid var(--border) !important;
+  border: 1px solid #DFCED8 !important;
   border-radius: var(--radius) !important;
   min-height: 44px;
 }
 
-/* ==================== INPUT / SELECT / TEXTAREA ==================== */
+#auditDaily [data-work] span,
+#view-dashboard #smartAlertsBox [data-ap-act] span:last-child,
+#view-dashboard .home-head .icon-btn {
+  color: var(--primary) !important;
+}
+#auditDaily .work-title span,
+.badge-navy,
+.badge {
+  background: var(--selected) !important;
+  color: var(--primary) !important;
+  border: 1px solid var(--border) !important;
+}
+
+/* ==================== INPUT / SELECT / CHECKBOX ==================== */
 input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
-input[type="month"],
-input[type="date"],
-input[type="search"],
-input[type="text"],
-input[type="number"],
-input[type="email"],
-input[type="password"],
 select,
 textarea {
   background: var(--surface) !important;
   color: var(--text) !important;
   border: 1px solid var(--border) !important;
   border-radius: var(--radius-sm) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 14px;
+  font-size: 16px !important;
+  min-height: 44px;
+}
+input::placeholder, textarea::placeholder {
+  color: var(--text-muted) !important;
+  opacity: 0.78;
 }
 input:focus, select:focus, textarea:focus {
-  outline: none !important;
+  outline: 2px solid var(--selected) !important;
   border-color: var(--primary) !important;
-  box-shadow: 0 0 0 2px var(--selected) !important;
 }
-input::placeholder, textarea::placeholder { color: var(--text-muted) !important; }
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  border: 1.5px solid var(--accent);
+  border-radius: 6px;
+  background-color: var(--surface);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 14px 14px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+input[type="checkbox"]:checked {
+  background-color: var(--primary) !important;
+  border-color: var(--primary) !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23FFFFFF' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.2 8.4l3 3 6.6-6.8'/%3E%3C/svg%3E") !important;
+}
 
-/* ==================== NHÃN & CẢNH BÁO (0 ĐỎ/CAM/VÀNG/NÂU) ==================== */
-.alert, .ap-alert, .ssa-alert {
-  border-radius: var(--radius) !important;
-  border-width: 1px !important;
-  font-size: 14px;
+/* ==================== CẢNH BÁO, TIẾN ĐỘ & BẢNG ==================== */
+.warning, .ap-acc-warn, .ap-warn-box, .badge-warn, .ssa-badge.warn {
+  background: var(--warning-bg) !important;
+  color: var(--warning) !important;
+  border: 1px solid #D9D2DF !important;
 }
-.alert-success, .badge-ok, .badge-success, .pill-success {
+.danger, .badge-danger, .ssa-badge.danger {
+  background: var(--danger-bg) !important;
+  color: var(--danger) !important;
+  border: 1px solid #DFCED8 !important;
+}
+.badge-ok, .ssa-badge.ok, .ap-ai-status.live {
   background: var(--icon-bg) !important;
   color: var(--success) !important;
   border: 1px solid var(--border) !important;
 }
-.alert-warn, .alert-warning, .badge-warn, .badge-warning, .pill-warn,
-.ap-acc-section .ap-acc-alert,
-.ap-acc-section [class*="warn"] {
-  background: var(--warning-bg) !important;
-  color: var(--warning) !important;
-  border: 1px solid var(--border) !important;
-}
-.alert-info, .badge-info, .pill-info {
-  background: var(--icon-bg) !important;
-  color: var(--accent) !important;
-  border: 1px solid var(--border) !important;
-}
-.alert-danger, .alert-error, .badge-danger, .badge-error {
-  background: var(--danger-bg) !important;
-  color: var(--danger) !important;
-  border: 1px solid var(--border) !important;
-}
-
-/* ==================== THANH TIẾN ĐỘ & BẢNG ==================== */
-.progress-track, .progress-bar-bg {
-  background: var(--border) !important;
+.progress-wrap {
+  background: var(--selected) !important;
   border-radius: 999px !important;
   overflow: hidden;
 }
-.progress-fill, .progress-bar-fill {
+.progress-bar {
   background: var(--primary) !important;
   border-radius: 999px !important;
 }
 table {
   width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  background: var(--surface) !important;
-  color: var(--text) !important;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
+  border-collapse: collapse;
+  background: var(--surface);
+  color: var(--text);
 }
-table thead th {
-  background: var(--bg) !important;
-  color: var(--primary) !important;
-  font-weight: 700;
-  border-bottom: 1px solid var(--border) !important;
-  padding: 10px 12px;
+table th {
+  background: var(--icon-bg);
+  color: var(--primary);
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
   font-size: 13.5px;
 }
-table tbody td {
-  border-bottom: 1px solid var(--border) !important;
-  color: var(--text) !important;
-  padding: 10px 12px;
+table td {
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
   font-size: 14px;
 }
-table tbody tr:last-child td { border-bottom: 0 !important; }
 
-/* ==================== AUTH, EXPERT SHEET, MODAL & TOAST ==================== */
-.auth-gate-overlay, .modal-overlay, .dialog-overlay {
-  background: rgba(6, 78, 59, 0.34) !important;
+/* ==================== ĐĂNG NHẬP, TRỢ LÝ AI & TOAST ==================== */
+html body #cloudAuthGate,
+.modal-overlay,
+.dialog-overlay {
+  background: rgba(27, 42, 56, 0.36) !important;
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
-.auth-gate-card {
+html body #cloudAuthGate .auth-gate-card {
   background: var(--surface) !important;
   border: 1px solid var(--border) !important;
   border-radius: 16px !important;
   color: var(--text) !important;
+  box-shadow: 0 20px 50px rgba(27, 42, 56, 0.14) !important;
 }
-#expertSheet, .expert-sheet {
+html body #cloudAuthGate label { color: var(--text) !important; }
+html body #cloudAuthGate button[type="button"],
+html body #cloudAuthGate .auth-toggle-pw {
+  background: var(--surface) !important;
+  color: var(--primary) !important;
+  border: 1px solid var(--border) !important;
+  min-height: 44px;
+}
+html body #expertSheet {
   background: var(--bg) !important;
   color: var(--text) !important;
   border-top: 2px solid var(--primary) !important;
 }
-#expertSheet .expert-head {
+html body #expertSheet .expert-head {
   background: var(--primary) !important;
-  color: var(--surface) !important;
+  color: #FFFFFF !important;
   border-bottom: 1px solid var(--primary-dark) !important;
 }
-#expertSheet .expert-head b,
-#expertSheet .expert-head .expert-sub { color: var(--surface) !important; }
-#expertSheet .expert-close {
-  background: rgba(255, 254, 250, 0.16) !important;
-  color: var(--surface) !important;
-  border: 1px solid #4a6b52 !important;
-  min-height: 38px !important;
-}
-#expertSheet .expert-body { background: var(--bg) !important; color: var(--text) !important; }
-#expertSheet .expert-chat-box,
-#expertSheet .expert-card,
-#expertSheet .expert-out,
-#expertSheet .expert-collapse,
-#expertSheet .lib-law,
-#expertSheet .lib-calc {
-  background: var(--surface) !important;
-  border: 1px solid var(--border) !important;
-  color: var(--text) !important;
-  border-radius: var(--radius-lg) !important;
-}
-#expertSheet #expertQuestion {
-  background: var(--bg) !important;
-  color: var(--text) !important;
-  border: 1px solid var(--border) !important;
-  font-size: 16px !important;
-}
-#expertSheet .expert-attach-btn {
-  background: var(--icon-bg) !important;
-  color: var(--primary) !important;
-  border: 1px solid var(--border) !important;
-}
-#expertSheet .expert-case,
-#expertSheet #expertHistory > *,
-#expertSheet #expertHistory button,
-#expertSheet #expertHistory div {
-  background: var(--bg) !important;
-  border-color: var(--border) !important;
-  color: var(--text) !important;
-  white-space: normal !important;
-  height: auto !important;
-  line-height: 1.45 !important;
-}
-#expertSheet .expert-progress, #expertSheet h3, #expertSheet .lib-out {
-  color: var(--primary) !important;
-}
-#expertSheet .expert-card span, #expertSheet .expert-out small, #expertSheet .lib-note {
-  color: var(--text-muted) !important;
-}
-.toast, .toast-item {
-  background: var(--primary) !important;
-  color: var(--surface) !important;
-  border: 1px solid var(--primary-dark) !important;
-  border-radius: var(--radius) !important;
-}
-
-/* ==================== NÚT XÓA NHANH (✕) Ở KHO CHỨNG TỪ ==================== */
-.doc-card-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.doc-del-x {
-  width: 34px;
-  height: 34px;
-  min-height: 34px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--border) !important;
-  background: var(--surface) !important;
-  color: var(--accent) !important;
-  font-size: 14px !important;
-  font-weight: 700 !important;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 !important;
-  cursor: pointer;
-}
-.doc-del-x:hover, .doc-del-x:focus-visible {
-  background: var(--danger-bg) !important;
-  color: var(--danger) !important;
-  border-color: var(--danger) !important;
-}
-#bottomBarAccounting .tab-btn-ai {
-  color: var(--primary) !important;
-  font-weight: 600 !important;
-}
-#bottomBarAccounting .tab-btn-ai svg {
-  background: var(--icon-bg) !important;
-  color: var(--primary) !important;
-  border: 1px solid var(--border) !important;
-  box-shadow: none !important;
-}
-.tab-bar-handle::before { background: var(--border) !important; }
-
-/* ==================== ĐÁP ỨNG ĐA THIẾT BỊ (MAC / WIN / IPAD / IPHONE) ==================== */
-@media (min-width: 1024px) {
-  .em-sidebar { position: fixed; top: 0; left: 0; bottom: 0; width: var(--sidebar-w); display: flex; }
-  .app-header { left: var(--sidebar-w) !important; width: calc(100% - var(--sidebar-w)) !important; right: 0 !important; }
-  main.app-main { margin-left: var(--sidebar-w) !important; max-width: calc(100% - var(--sidebar-w)) !important; padding: 20px 28px 40px !important; }
-  .tab-bar { display: none !important; }
-}
-
-html.is-ipad.is-portrait .em-sidebar {
-  position: fixed; top: 0; left: 0; bottom: 0;
-  width: var(--sidebar-rail-w) !important;
-  display: flex !important;
-  padding: 16px 8px !important;
-  align-items: center;
-}
-html.is-ipad.is-portrait .em-sb-brand > div:not(.em-sb-logo),
-html.is-ipad.is-portrait .em-sb-item span,
-html.is-ipad.is-portrait .em-sb-group-label,
-html.is-ipad.is-portrait .em-sb-support > span:not(.em-sb-support-ico) { display: none !important; }
-html.is-ipad.is-portrait .em-sb-item { justify-content: center; padding: 0; width: 48px; height: 48px; }
-html.is-ipad.is-portrait .app-header { left: var(--sidebar-rail-w) !important; width: calc(100% - var(--sidebar-rail-w)) !important; }
-html.is-ipad.is-portrait main.app-main { margin-left: var(--sidebar-rail-w) !important; max-width: calc(100% - var(--sidebar-rail-w)) !important; padding: 16px 18px 36px !important; }
-html.is-ipad.is-portrait .tab-bar { display: none !important; }
-
-html.is-windows ::-webkit-scrollbar { width: 9px; height: 9px; }
-html.is-windows ::-webkit-scrollbar-track { background: var(--bg); }
-html.is-windows ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; border: 2px solid var(--bg); }
-html.is-windows main.app-main, html.is-windows .card, html.is-windows .kpi-grid > * { min-width: 0; }
-
-html.is-iphone .em-sidebar, html.is-compact .em-sidebar { display: none !important; }
-html.is-iphone .app-header, html.is-compact .app-header { left: 0 !important; width: 100% !important; padding-top: env(safe-area-inset-top, 0px); }
-html.is-iphone main.app-main, html.is-compact main.app-main {
-  margin-left: 0 !important;
-  max-width: 100vw !important;
-  padding: 12px 12px calc(96px + env(safe-area-inset-bottom, 0px)) !important;
-  overflow-x: clip !important;
-}
-html.is-iphone .tab-bar, html.is-compact .tab-bar { display: flex !important; padding-bottom: env(safe-area-inset-bottom, 0px); }
-
-@media (max-width: 767px) {
-  .grid-kpi, .kpi-grid, .ap-acc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 10px !important; }
-  input, select, textarea, #expertQuestion { font-size: 16px !important; }
-  button, .btn-primary, .btn-secondary, .ssa-btn, .ap-btn, .tab-btn, .doc-del-x { min-height: 44px; }
-  .doc-del-x { width: 40px; height: 40px; }
-  .guide-step { flex: 0 0 min(72vw, 220px) !important; font-size: 13.5px !important; }
-}
-
-/* === v11.10 ULTRA-SPECIFICITY LIGHT LOCKDOWN === */
-html, body {
-  background: #01273f !important;
-  color: #c2d3dc !important;
-  color-scheme: light !important;
-}
-html body #cloudAuthGate {
-  background: rgba(6, 78, 59, 0.34) !important;
-  color-scheme: light !important;
-}
-html body #cloudAuthGate .auth-gate-card {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  border-radius: 16px !important;
-  color: #c2d3dc !important;
-  box-shadow: 0 18px 48px rgba(6, 78, 59, 0.18) !important;
-}
-html body #cloudAuthGate label {
-  color: #c2d3dc !important;
-}
-html body #cloudAuthGate input[type="text"],
-html body #cloudAuthGate input[type="password"],
-html body #cloudAuthGate input[type="email"] {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-  font-size: 16px !important;
-}
-html body #cloudAuthGate input::placeholder {
-  color: #c2d3dc !important;
-}
-html body #cloudAuthGate button[type="button"],
-html body #cloudAuthGate .auth-toggle-pw {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-  font-weight: 600 !important;
-  min-height: 44px !important;
-}
-html body #cloudAuthGate input[type="checkbox"] {
-  accent-color: #c2d3dc !important;
-}
-html body #cloudAuthGate button[type="submit"],
-html body #cloudAuthGate .btn-auth-submit,
-html body #cloudAuthGate #gateLoginSubmitBtn {
-  background: #c2d3dc !important;
-  border: 1px solid #4a6b52 !important;
-  color: #01273f !important;
-  font-weight: 600 !important;
-  min-height: 44px !important;
-}
-html body #expertSheet {
-  background: #01273f !important;
-  color: #c2d3dc !important;
-  color-scheme: light !important;
-}
-html body #expertSheet .expert-head {
-  background: #c2d3dc !important;
-  color: #01273f !important;
-  border-bottom: 1px solid #4a6b52 !important;
-}
 html body #expertSheet .expert-head b,
-html body #expertSheet .expert-head .expert-sub {
-  color: #01273f !important;
-}
+html body #expertSheet .expert-head .expert-sub { color: #FFFFFF !important; }
 html body #expertSheet .expert-close {
-  background: rgba(255, 254, 250, 0.16) !important;
-  border: 1px solid #4a6b52 !important;
-  color: #01273f !important;
+  background: rgba(255, 255, 255, 0.16) !important;
+  color: #FFFFFF !important;
+  border: 1px solid rgba(255, 255, 255, 0.32) !important;
 }
-html body #expertSheet .expert-body {
-  background: #01273f !important;
-  color: #c2d3dc !important;
-}
+html body #expertSheet .expert-body { background: var(--bg) !important; color: var(--text) !important; }
 html body #expertSheet .expert-chat-box,
 html body #expertSheet .expert-card,
 html body #expertSheet .expert-out,
 html body #expertSheet .expert-collapse,
 html body #expertSheet .lib-law,
 html body #expertSheet .lib-calc {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text) !important;
+  border-radius: var(--radius-lg) !important;
 }
-html body #expertSheet .expert-chat-box #expertQuestion,
-html body #expertSheet #expertQuestion {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-  font-size: 16px !important;
+html body #expertSheet .expert-collapse > summary { color: var(--text) !important; }
+html body #expertSheet .expert-collapse > summary::after { color: var(--primary) !important; }
+.toast, .toast-item {
+  background: var(--primary) !important;
+  color: #FFFFFF !important;
+  border: 1px solid var(--primary-dark) !important;
+  border-radius: var(--radius) !important;
 }
-html body #expertSheet .expert-chat-box #expertQuestion::placeholder {
-  color: #c2d3dc !important;
+
+/* ==================== THANH ĐIỀU HƯỚNG DƯỚI (IPHONE / COMPACT) ==================== */
+html body .tab-bar,
+html body #bottomBarAudit,
+html body #bottomBarAccounting {
+  background: rgba(255, 255, 255, 0.97) !important;
+  border-top: 1px solid var(--border) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  z-index: 9998 !important;
 }
-html body #expertSheet .expert-actions button {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-  font-weight: 600 !important;
-  min-height: 44px !important;
-}
-html body #expertSheet .expert-actions .expert-primary,
-html body #expertSheet #expertRun {
-  background: #c2d3dc !important;
-  border: 1px solid #4a6b52 !important;
-  color: #01273f !important;
-  font-weight: 600 !important;
-  min-height: 44px !important;
-}
-html body #expertSheet .expert-collapse > summary {
-  color: #c2d3dc !important;
+html body .tab-bar .tab-btn,
+html body #bottomBarAudit .tab-btn,
+html body #bottomBarAccounting .tab-btn {
+  color: var(--text-muted) !important;
   background: transparent !important;
 }
-html body #expertSheet .expert-collapse > summary::after {
-  color: #c2d3dc !important;
-}
-html body #expertSheet .expert-attach-btn {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-}
-html body #expertSheet .lib-tab {
-  background: #01273f !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
-}
-html body #expertSheet .lib-tab.active {
-  background: #DCE9E1 !important;
-  border: 1px solid #4a6b52 !important;
-  color: #c2d3dc !important;
+html body .tab-bar .tab-btn.active,
+html body #bottomBarAudit .tab-btn.active,
+html body #bottomBarAccounting .tab-btn.active {
+  color: var(--primary) !important;
+  font-weight: 700 !important;
 }
 
-/* v11.16 hai mau chu dao */
-:root{--bg:#01273f!important;--surface:#01273f!important;--surface-2:#01273f!important;--surface-3:#01273f!important;--text:#4a6b52!important;--text-muted:#4a6b52!important;--text-soft:#4a6b52!important;--primary:#4a6b52!important;--border:#4a6b52!important}
-body{background:#01273f!important;color:#c2d3dc!important}
-body *:not(button){color:#c2d3dc!important}
-body button{color:#c2d3dc}
-body button[class*="primary"],body .btn-primary,body .btn-accent,body button[class*="accent"]{background:#c2d3dc!important;color:#01273f!important}
-body button[class*="primary"] *,body .btn-primary *,body .btn-accent *,body button[class*="accent"] *{color:#01273f!important}
-input,select,textarea,option{color:#c2d3dc!important;background-color:#01273f!important}
-input::placeholder,textarea::placeholder{color:#c2d3dc!important;opacity:.75}
-a{color:#c2d3dc!important}
-#auditScanSummaryCard{background:#01273f!important;border-color:#4a6b52!important}
-#auditScanSummaryCard button,#auditScanSummaryCard span{color:#c2d3dc!important}
-
-/* v11.18 khoa uu tien mau - sua mat chu */
-html body{--bg:#01273f!important;--surface:#01273f!important;--surface-2:#01273f!important;--surface-3:#01273f!important;--primary:#01273f!important;--text:#c2d3dc!important;--text-muted:#c2d3dc!important;--text-soft:#c2d3dc!important;background:#01273f!important;color:#c2d3dc!important}
-html body main,html body section,html body [class*="card"],html body [class*="panel"],html body [class*="page-"],html body [class*="screen"]{background-color:#01273f!important}
-html body div,html body span,html body p,html body label,html body h1,html body h2,html body h3,html body h4,html body li,html body td,html body th,html body small,html body strong,html body a{color:#c2d3dc!important}
-html body button{color:#c2d3dc!important}
-html body input,html body select,html body textarea{color:#c2d3dc!important;background-color:#01273f!important}
-
-/* v11.19 ra soat ky - class chinh xac tu index */
-html body .hdr-mode-tab.active,html body .seg-tab.active,html body .tab-btn.active,html body .settings-tab-btn.active,html body .btn-primary,html body .btn-accent{background-color:#c2d3dc!important;color:#01273f!important}
-html body .hdr-mode-tab.active *,html body .seg-tab.active *,html body .tab-btn.active *,html body .settings-tab-btn.active *,html body .btn-primary *,html body .btn-accent *{color:#01273f!important}
-html body .hdr-mode-tab:not(.active),html body .seg-tab:not(.active),html body .tab-btn:not(.active),html body .btn-secondary,html body .btn-ghost,html body .btn-danger-soft,html body .icon-btn{background-color:#01273f!important;color:#c2d3dc!important}
-html body .hdr-mode-tab:not(.active) *,html body .seg-tab:not(.active) *,html body .tab-btn:not(.active) *,html body .btn-secondary *,html body .btn-ghost *{color:#c2d3dc!important}
-html body #auditScanSummaryCard{background-color:#01273f!important}
-html body #auditScanSummaryCard>button,html body #auditScanSummaryCard>button>span:first-child{color:#c2d3dc!important}
-html body #auditScanCntAll,html body #auditScanCntPending,html body #auditScanCntReview{background-color:#c2d3dc!important;color:#01273f!important}
-
-/* v11.20 khoa theme 2 mau, class chinh xac */
-html:root,html:root[data-theme]{color-scheme:dark;--bg:#01273f;--surface:#01273f;--surface-2:#01273f;--surface-3:#01273f;--card:#01273f;--panel:#01273f;--primary:#01273f;--accent:#4a6b52;--accent-soft:#01273f;--border:#4a6b52;--text:#4a6b52;--text-muted:#4a6b52;--text-soft:#4a6b52}
-html body{background-color:#01273f!important;color:#c2d3dc!important}
-html body .view,html body .card,html body .ap-card,html body .panel{background-color:#01273f!important;color:#c2d3dc!important}
-html body #auditScanSummaryCard{background-color:#01273f!important}
-html body #auditScanSummaryCard button,html body #auditScanSummaryCard button span{color:#c2d3dc!important}
-html body #auditScanCntAll,html body #auditScanCntPending,html body #auditScanCntReview{background-color:#c2d3dc!important;color:#01273f!important}
-html body .hdr-mode-tab.active,html body .seg-tab.active,html body .tab-btn.active,html body .settings-tab-btn.active,html body .btn-primary,html body .btn-accent{background-color:#c2d3dc!important;color:#01273f!important}
-html body .hdr-mode-tab.active *,html body .seg-tab.active *,html body .tab-btn.active *,html body .settings-tab-btn.active *,html body .btn-primary *,html body .btn-accent *{color:#01273f!important}
-
-/* v1123 sua dung goc: --selected sang + chu sang = mat chu */
-body,body *{color:#c2d3dc!important;-webkit-text-fill-color:#c2d3dc!important}
-body{background-color:#01273f!important}
-#view-dashboard.active :is(.btn-secondary,.btn-ghost,.badge-navy),#auditDaily .work-title span,
-.badge,.badge-navy,.ssa-status,.ssa-btn.secondary,.ssa-btn.warn,
-[class*="badge"],[class*="pill"],[class*="chip"]{background:transparent!important;background-color:transparent!important;border:1px solid #4a6b52!important}
-#view-dashboard.active .progress-wrap,.progress-wrap{background:transparent!important;border:1px solid #4a6b52!important}
-.progress-bar{background:#c2d3dc!important}
-body button{background-color:transparent!important}
-body a{color:#c2d3dc!important}
-
-/* v1124: khoi nen sang thi chu toi #01273f */
-html body .hdr-mode-tab.active,html body .hdr-mode-tab.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .btn-primary,html body .btn-primary *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .btn-accent,html body .btn-accent *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .seg-tab.active,html body .seg-tab.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .tab-btn.active,html body .tab-btn.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .settings-tab-btn.active,html body .settings-tab-btn.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .em-sb-item.active,html body .em-sb-item.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .lib-tab.active,html body .lib-tab.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .ap-tab.active,html body .ap-tab.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .ap-tabs button.active,html body .ap-tabs button.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .expert-primary,html body .expert-primary *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body #expertRun,html body #expertRun *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .expert-head,html body .expert-head *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body #auditTools summary,html body #auditTools summary *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .ssa-btn.primary,html body .ssa-btn.primary *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .ssa-step.active,html body .ssa-step.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body button.ssa-step.active,html body button.ssa-step.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .ap-acc-pill.active,html body .ap-acc-pill.active *{color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-
-/* v1128 CHOT 2 MAU + bo cuc + header */
-html,body{background:#01273f!important;color:#c2d3dc!important}
-html body *:not(#ap-x):not(#ap-y):not(#ap-z),html body *:not(#ap-x):not(#ap-y):not(#ap-z)::before,html body *:not(#ap-x):not(#ap-y):not(#ap-z)::after{
- background-color:#01273f!important;background-image:none!important;
- color:#c2d3dc!important;-webkit-text-fill-color:#c2d3dc!important;
- border-color:#4a6b52!important;outline-color:#4a6b52!important;
- box-shadow:none!important;text-shadow:none!important;caret-color:#4a6b52!important}
-html body img:not(#ap-x):not(#ap-y):not(#ap-z),html body video:not(#ap-x):not(#ap-y):not(#ap-z),html body canvas:not(#ap-x):not(#ap-y):not(#ap-z){background-color:transparent!important}
-html body ::placeholder{color:#c2d3dc!important;-webkit-text-fill-color:#c2d3dc!important;opacity:.75}
-html body ::selection{background:#c2d3dc!important;color:#01273f!important;-webkit-text-fill-color:#01273f!important}
-html body .active:not(#ap-x):not(#ap-y):not(#ap-z),html body [aria-selected="true"]:not(#ap-x):not(#ap-y):not(#ap-z){box-shadow:inset 0 0 0 2px #4a6b52!important;font-weight:700!important}
-html body .progress-bar:not(#ap-x):not(#ap-y):not(#ap-z){background-color:#c2d3dc!important}
-html body input[type="checkbox"],html body input[type="range"]{accent-color:#c2d3dc!important}
-@media (max-width:1023px){html body main.app-main{padding-top:calc(env(safe-area-inset-top,0px) + 122px)!important}}
-html body li{overflow-wrap:anywhere!important;word-break:break-word!important}
-html body li button{margin:4px 4px 4px 0!important;vertical-align:middle!important}
-html body header.app-header,html body .app-header{z-index:9999!important;background-color:#01273f!important}
-html body .tab-bar,html body #bottomBarAudit,html body #bottomBarAccounting{z-index:9998!important;background-color:#01273f!important}
-
-/* v1129: khong cat khuc tren */
-@media (max-width:1023px){
- html{scroll-padding-top:calc(env(safe-area-inset-top,0px) + 150px)!important}
- html body main.app-main{padding-top:calc(env(safe-area-inset-top,0px) + 150px)!important}
+/* ==================== CAMERA LIVE (TRONG SUỐT 100%, TRÊN HEADER) ==================== */
+html body #ssaLiveCamOverlay {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 10050 !important;
+  background: #000000 !important;
+  color: #FFFFFF !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-stage,
+html body #ssaLiveCamOverlay video {
+  background: #000000 !important;
+  object-fit: cover !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-guide {
+  background: transparent !important;
+  border: 2px dashed rgba(255, 255, 255, 0.85) !important;
+  box-shadow: none !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-guide.ready {
+  border: 3px solid #E3EEF5 !important;
+  box-shadow: 0 0 0 9999px rgba(27, 42, 56, 0.28) !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-top,
+html body #ssaLiveCamOverlay .ssa-lcam-bottom {
+  background: rgba(27, 42, 56, 0.86) !important;
+  color: #FFFFFF !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-chip,
+html body #ssaLiveCamOverlay .ssa-lcam-msg {
+  background: rgba(27, 42, 56, 0.72) !important;
+  color: #FFFFFF !important;
+  border: 1px solid rgba(255, 255, 255, 0.35) !important;
+}
+html body #ssaLiveCamOverlay .ssa-lcam-top button,
+html body #ssaLiveCamOverlay .ssa-lcam-bottom button {
+  background: rgba(255, 255, 255, 0.14) !important;
+  color: #FFFFFF !important;
+  border: 1px solid rgba(255, 255, 255, 0.35) !important;
+  min-height: 44px;
 }
 
-/* v1130: thang rule html.is-iphone main.app-main{padding:12px} */
-html body main.app-main:not(#ap-x):not(#ap-y){
- padding-top:calc(env(safe-area-inset-top,0px) + 84px)!important}
+/* ==================== NÚT XÓA NHANH (✕) Ở KHO CHỨNG TỪ ==================== */
+.doc-card-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.doc-del-x {
+  width: 36px;
+  height: 36px;
+  min-height: 36px !important;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--danger);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  cursor: pointer;
+}
 
-/* v1131: khung camera trong suot, khong che hinh */
-html body .ssa-lcam-guide:not(#ap-x):not(#ap-y):not(#ap-z),html body .ssa-lcam-stage:not(#ap-x):not(#ap-y):not(#ap-z),
-html body #ssaLiveCamOverlay:not(#ap-x):not(#ap-y):not(#ap-z),html body .ssa-lcam-chips:not(#ap-x):not(#ap-y):not(#ap-z),
-html body .ssa-lcam-top:not(#ap-x):not(#ap-y):not(#ap-z),html body .ssa-lcam-bottom:not(#ap-x):not(#ap-y):not(#ap-z),
-html body .ssa-lcam-strip:not(#ap-x):not(#ap-y):not(#ap-z){background-color:transparent!important}
-html body input[type="checkbox"]:not(#ap-x):not(#ap-y):not(#ap-z){appearance:none!important;-webkit-appearance:none!important;
- width:22px!important;height:22px!important;border:2px solid #4a6b52!important;border-radius:6px!important;
- background-color:#01273f!important;vertical-align:middle!important}
-html body input[type="checkbox"]:checked:not(#ap-x):not(#ap-y):not(#ap-z){background-color:#c2d3dc!important}
+/* ==================== ĐÁP ỨNG ĐA THIẾT BỊ ==================== */
+html.is-desktop .em-sidebar,
+html.is-ipad.is-landscape .em-sidebar { display: flex !important; }
+html.is-desktop .app-header,
+html.is-ipad.is-landscape .app-header {
+  left: var(--sidebar-w) !important;
+  width: calc(100% - var(--sidebar-w)) !important;
+  right: 0 !important;
+}
+html.is-desktop main.app-main,
+html.is-ipad.is-landscape main.app-main {
+  margin-left: var(--sidebar-w) !important;
+  max-width: calc(100% - var(--sidebar-w)) !important;
+  padding: 20px 28px 40px !important;
+}
+html.is-desktop .tab-bar,
+html.is-ipad.is-landscape .tab-bar { display: none !important; }
 
-/* v1132: moi lop phu camera trong suot ke ca pseudo */
-html body [class*="lcam"]:not(#ap-x):not(#ap-y):not(#ap-z),html body [class*="lcam"] *:not(#ap-x):not(#ap-y):not(#ap-z),
-html body [class*="lcam"]:not(#ap-x):not(#ap-y):not(#ap-z)::before,html body [class*="lcam"]:not(#ap-x):not(#ap-y):not(#ap-z)::after,
-html body [class*="lcam"] *:not(#ap-x):not(#ap-y):not(#ap-z)::before,html body [class*="lcam"] *:not(#ap-x):not(#ap-y):not(#ap-z)::after{
- background-color:transparent!important;box-shadow:none!important}
-html body [class*="lcam"] .ssa-lcam-chip:not(#ap-x):not(#ap-y):not(#ap-z),html body [class*="lcam"] button:not(#ap-x):not(#ap-y):not(#ap-z),
-html body [class*="lcam"] label:not(#ap-x):not(#ap-y):not(#ap-z){background-color:#01273f!important}
-html body input[type="checkbox"]:not(#ap-x):not(#ap-y):not(#ap-z){flex:0 0 22px!important;align-self:center!important;
- min-height:22px!important;max-height:22px!important}
+html.is-ipad.is-portrait .em-sidebar { display: flex !important; width: var(--sidebar-rail-w) !important; }
+html.is-ipad.is-portrait .em-sb-text,
+html.is-ipad.is-portrait .em-sb-section,
+html.is-ipad.is-portrait .em-sb-kbd { display: none !important; }
+html.is-ipad.is-portrait .em-sb-item { justify-content: center; padding: 10px 0; }
+html.is-ipad.is-portrait .app-header { left: var(--sidebar-rail-w) !important; width: calc(100% - var(--sidebar-rail-w)) !important; }
+html.is-ipad.is-portrait main.app-main { margin-left: var(--sidebar-rail-w) !important; max-width: calc(100% - var(--sidebar-rail-w)) !important; }
+html.is-ipad.is-portrait .tab-bar { display: none !important; }
 
-/* v1133: vien xanh reu Honda Dream */
-html body *:not(#ap-x):not(#ap-y):not(#ap-z),html body *:not(#ap-x):not(#ap-y):not(#ap-z)::before,html body *:not(#ap-x):not(#ap-y):not(#ap-z)::after{
- border-color:#4a6b52!important;outline-color:#4a6b52!important}
-
-/* v1134: chot vien reu ke ca bong vien the dang chon */
-html body *:not(#ap-x):not(#ap-y):not(#ap-z){border-color:#4a6b52!important;outline-color:#4a6b52!important}
-html body [aria-selected="true"]:not(#ap-x):not(#ap-y):not(#ap-z){box-shadow:inset 0 0 0 2px #4a6b52!important}
+html.is-iphone .em-sidebar,
+html.is-compact .em-sidebar { display: none !important; }
+html.is-iphone .app-header,
+html.is-compact .app-header {
+  left: 0 !important;
+  width: 100% !important;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+@media (max-width: 1023px) {
+  html { scroll-padding-top: calc(env(safe-area-inset-top, 0px) + 128px) !important; }
+  html body main.app-main {
+    margin-left: 0 !important;
+    max-width: 100vw !important;
+    padding: calc(env(safe-area-inset-top, 0px) + 128px) 12px calc(96px + env(safe-area-inset-bottom, 0px)) !important;
+    overflow-x: clip !important;
+  }
+}
+@media (max-width: 767px) {
+  html body #view-dashboard.active #kpiGrid,
+  .grid-kpi,
+  .kpi-grid,
+  .ap-acc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+  button, .btn-primary, .btn-secondary, .ssa-btn, .ap-btn, .tab-btn, .hdr-intel-btn, .ap-ai-mode-btn, .ap-ai-chip {
+    min-height: 44px;
+  }
+}
+@media (min-width: 768px) {
+  html body #view-dashboard.active #kpiGrid {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 12px !important;
+  }
+}

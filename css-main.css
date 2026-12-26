@@ -8,7 +8,7 @@
       --bg: #01273f;
       --surface: #01273f;
       --surface-2: #01273f;
-      --border: #4a6b52;
+      --border: #c2d3dc;
       --text: #0f172a;
       --text-muted: #c2d3dc;
       --text-soft: #64748b;
@@ -346,7 +346,7 @@
       .brand { gap: 7px; flex-shrink: 0; }
       .brand-title { font-size: 14.5px; white-space: nowrap; }
       .brand-sub { display: none; }
-      .hdr-intel-btn { padding: 4px 8px; font-size: 12px; min-height: 32px; }
+      .hdr-intel-btn { padding: 4px 10px; font-size: 13px; min-height: 44px; }
       .hdr-intel-btn span { display: none; }
       .pill-status { font-size: 10px; padding: 3px 7px; }
       .header-status { gap: 5px; }
@@ -1683,13 +1683,13 @@
       .app-main { padding: 0 !important; max-width: none !important; margin: 0 !important; }
       .view { display: none !important; }
       .view.active { display: block !important; }
-      .ap-acc-root, .ap-acc-section, .ap-acc-card { background: #01273f !important; color: #000 !important; border-color: #4a6b52 !important; box-shadow: none !important; }
+      .ap-acc-root, .ap-acc-section, .ap-acc-card { background: #01273f !important; color: #000 !important; border-color: #cbd5e1 !important; box-shadow: none !important; }
       .ap-acc-table thead, .report-sheet thead { display: table-header-group; }
       .ap-acc-table tr, .report-sheet tr { break-inside: avoid; }
       .card { border: none !important; box-shadow: none !important; padding: 0 !important; }
       .report-sheet { border: none !important; padding: 0 !important; background: #01273f !important; color: #000 !important; }
       .report-sheet h1, .report-sheet h2 { color: #0f1f3d !important; border-color: #0f1f3d !important; }
-      .report-sheet th, .report-sheet td { border-color: #4a6b52 !important; color: #000 !important; }
+      .report-sheet th, .report-sheet td { border-color: #94a3b8 !important; color: #000 !important; }
     }
     /* v9.16: dễ dùng cho 1 người dùng + hướng dẫn */
     button,input,select,textarea{min-height:44px}
@@ -1761,4 +1761,4 @@
       #view-dashboard:not(.show-more)>*:nth-child(n+8){display:none!important}
     }
   #bottomBarAccounting .tab-btn-ai{color:#93c5fd;font-weight:800}
-#bottomBarAccounting .tab-btn-ai svg{background:#4a6b52;border-radius:999px;padding:5px;width:34px;height:34px;color:#fff;box-shadow:0 4px 14px rgba(124,58,237,.55)}
+#bottomBarAccounting .tab-btn-ai svg{background:#c2d3dc;border-radius:999px;padding:5px;width:34px;height:34px;color:#fff;box-shadow:0 4px 14px rgba(124,58,237,.55)}

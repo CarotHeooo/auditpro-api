@@ -364,7 +364,7 @@
   box-sizing: border-box;
   padding: 9px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border, #4a6b52);
+  border: 1px solid var(--border, #cbd5e1);
   background: var(--surface, #01273f);
   color: inherit;
   font-size: 16px; /* prevent iOS Safari auto-zoom */
@@ -505,7 +505,7 @@
   color: var(--danger, #9fa8da);
 }
 .ssa-status {
-  background: var(--selected, #DCE9E1);
+  background: var(--accent-soft, #01273f);
   color: var(--accent, #2563eb);
   border: 1px solid var(--border, #e2e8f0);
 }
@@ -554,7 +554,7 @@ button.ssa-step.done {
 #ssaLiveCamOverlay {
   position: fixed;
   inset: 0;
-  z-index: 9999;
+  z-index: 10050;
   background: #01273f;
   display: flex;
   flex-direction: column;
