@@ -1926,6 +1926,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
             if (/location is not supported/i.test(msg)) break;
             continue;
           }
+          if (data.candidates?.[0]?.finishReason === "MAX_TOKENS") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
           const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
           const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
           if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
@@ -1953,7 +1954,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
-      return (data.content || []).map((c) => c.text || '').join('\n');
+      if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+          return (data.content || []).map((c) => c.text || '').join('\n');
     }
     const map = {
       groq: { url: 'https://api.groq.com/openai/v1/chat/completions', key: String(env.GROQ_API_KEY || '').trim() },
@@ -1977,7 +1979,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
-    return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+    if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+          return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
   } catch (err) {
     if (err && err.name === 'AbortError') throw new Error(`Quá thời gian chờ AI (${provider}, 35s).`);
     throw err;
