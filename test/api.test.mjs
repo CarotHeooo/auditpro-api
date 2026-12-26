@@ -87,11 +87,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.19', async () => {
+test('health trả phiên bản 2.4.20', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.19');
+  assert.equal(r.data.version, '2.4.20');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -137,20 +137,26 @@ test('cách ly dữ liệu và file giữa 2 tài khoản', async () => {
   });
   assert.equal(chgU2.status, 200, JSON.stringify(chgU2));
 
+  const newToken = chgU2.data.token;
+  assert.ok(newToken);
+  assert.equal((await h.call('GET', '/api/sync/pull', { token: u2Token })).status, 401);
   await h.call('POST', '/api/sync/push', {
     token: admin.token,
     body: { items: [{ store: 'findings', id: 'F-ADMIN', data: { title: 'rieng admin' } }] },
   });
-  const pullU2 = await h.call('GET', '/api/sync/pull', { token: u2Token });
+  const own = await h.call('GET', '/api/sync/pull', { token: admin.token });
+  assert.equal(own.status, 200);
+  assert.match(JSON.stringify(own.data), /F-ADMIN/);
+  const pullU2 = await h.call('GET', '/api/sync/pull', { token: newToken });
   assert.equal(pullU2.status, 200);
   assert.doesNotMatch(JSON.stringify(pullU2.data), /F-ADMIN/);
 
   const adminId = admin.user.id;
   await h.FILES.put(`evidence/${adminId}/secret.txt`, 'mat');
-  const listU2 = await h.call('GET', '/api/files', { token: u2Token });
+  const listU2 = await h.call('GET', '/api/files', { token: newToken });
   assert.equal(listU2.status, 200);
   assert.doesNotMatch(JSON.stringify(listU2.data), /secret\.txt/);
-  const getU2 = await h.call('GET', `/api/files/${encodeURIComponent(`evidence/${adminId}/secret.txt`)}`, { token: u2Token });
+  const getU2 = await h.call('GET', `/api/files/${encodeURIComponent(`evidence/${adminId}/secret.txt`)}`, { token: newToken });
   assert.equal(getU2.status, 404);
 });
 
@@ -246,3 +252,39 @@ test('OCR từ chối ảnh sai định dạng trước khi gọi text-only', as
   const row = h.DB._db.prepare("SELECT COUNT(*) AS c FROM sync_log WHERE action = 'ai_chat'").get();
   assert.equal(Number(row.c), 0); // Slot được hoàn lại sau khi mọi provider đều lỗi
 });
+test('Company roles, concurrency, replay and proof',async()=>{
+const h=createHarness(),a=await h.bootstrapAndLogin()
+async function user(username){
+ const password='secret-test-111'
+ await h.call('POST','/api/admin/users',{token:a.token,body:{username,password,role:'user',display_name:username}})
+ const l=await h.call('POST','/api/auth/login',{body:{username,password}})
+ const c=await h.call('POST','/api/auth/change-password',{token:l.data.token,body:{current_password:password,new_password:'new-password-456'}})
+ return {token:c.data.token,user:l.data.user}
+}
+const b=await user('reviewer'),c=await user('payer')
+const team={maker:a.user.id,reviewer:b.user.id,payer:c.user.id}
+h.env.APPROVAL_TEAMS=JSON.stringify({A:team,B:{...team,payer:b.user.id}})
+const get=async(x,company)=>h.call('GET','/api/approvals?company='+company,{token:x.token})
+const post=async(x,action,extra={})=>(await h.call('POST','/api/approvals',{token:x.token,body:{company:'A',ref:'PC1',party:'Nhà cung cấp',amount:400000,action,...extra}})).status
+assert.equal((await get(a,'B')).status,403)
+assert.equal(await post(a,'submit',{company:'C'}),403)
+assert.equal(await post(a,'submit',{amount:0}),400)
+assert.equal(await post(a,'submit'),200)
+assert.equal(await post(a,'submit',{ref:'pc 1'}),409)
+assert.equal(await post(a,'approve'),403)
+assert.equal(await post(c,'paid',{proof:'A'}),409)
+assert.equal(await post(b,'approve',{amount:100}),409)
+assert.deepEqual((await Promise.all([post(b,'approve'),post(b,'approve')])).sort(),[200,409])
+assert.equal(await post(b,'paid'),403)
+assert.equal(await post(c,'paid'),400)
+assert.equal(await post(c,'paid',{proof:'BK1'}),200)
+assert.equal(await post(c,'paid',{proof:'BK2'}),409)
+assert.equal(await post(a,'submit',{ref:'PC2'}),200)
+assert.equal(await post(b,'approve',{ref:'PC2'}),200)
+assert.equal(await post(c,'paid',{ref:'PC2',proof:'BK1'}),409)
+const rows=(await get(c,'A')).data.rows
+assert.equal(rows[0].status,'approved')
+assert.equal(rows[1].payer,c.user.id)
+assert.equal(rows[1].reviewer,b.user.id)
+assert.equal(rows[1].maker,a.user.id)
+})
