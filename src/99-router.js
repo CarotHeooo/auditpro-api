@@ -320,7 +320,7 @@ export default {
             return jsonResp({code:'RECORD_TOO_LARGE',error:'Bản ghi '+String(it.id).slice(0,80)+' quá lớn cho D1. Chưa ghi gói này.'},413,request,env);
           const revisionAllowed=await checkLockRevision(env.DB,account,it);
           if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
-          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
+          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Kỳ đã khóa. Không thể thay đổi chứng từ, bút toán hoặc biên bản khi chưa mở khóa có lý do.'},409,request,env);
           keys.add(key);
         }
         // A D1 batch commits its clock and records together. Concurrent batches get distinct cursors.
@@ -436,6 +436,24 @@ export default {
         });
         return jsonResp({ ok: true, files, has_more:!!listed.truncated, next_cursor:listed.truncated?listed.cursor:null }, 200, request, env);
       }
+      if (request.method === 'POST' && path === '/api/files/telegram') {
+        const body = await readJson(request,4096);
+        const key = String(body?.key || '');
+        const missing = ()=>jsonResp({error:'Không tìm thấy chứng từ của tài khoản này.'},404,request,env);
+        if (!key.startsWith('evidence/'+account.id+'/')) return missing();
+        const row = await env.DB.prepare(
+          'SELECT name,sha256,size_bytes FROM cloud_files WHERE account_id=? AND key=? AND category<>? AND ref_count>0'
+        ).bind(account.id,key,'backup').first();
+        if (!row || classifyR2Category(key,'')==='backup' || row.size_bytes>MAX_UPLOAD_BYTES) return missing();
+        const obj = await env.FILES.get(key);
+        if (!obj || obj.size>MAX_UPLOAD_BYTES) return missing();
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        if (bytes.length!==row.size_bytes || await sha256BytesHex(bytes)!==row.sha256 ||
+            (body.sha256 && body.sha256!==row.sha256))
+          return jsonResp({error:'Tệp không khớp bản gốc. Đã dừng gửi.'},409,request,env);
+        const result = await sendEvidenceDocument(env,account.id,bytes,row.name,body.name);
+        return jsonResp({...result,ok:result.sent},result.sent?200:502,request,env);
+      }
       if (request.method === 'POST' && path === '/api/files/upload') {
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'File upload vượt giới hạn kích thước.' }, 413, request, env);
@@ -510,11 +528,10 @@ export default {
             await writeLog(env, account.id, 'storage_warn85', `${usage.r2.pct}%`);
             await notifyAccount(ctx, env, account.id, `⚠️ <b>Cảnh báo bộ nhớ Cloud</b>\nTài khoản: @${esc(account.username)}\nR2 đã dùng <b>${usage.r2.pct}%</b> (giới hạn khóa ở 95% để giữ $0).`);
           }
-        } else {
-          await notifyAccount(ctx, env, account.id,
-            `📎 <b>Đã lưu tệp trên R2</b>\nTài khoản: @${esc(account.username)}\n${esc(check.ext.slice(1).toUpperCase())} · ${bin.length} byte\nTải tệp không tự ghi sổ. Để gửi số liệu trên máy, chọn “Gửi báo cáo Telegram” trong ứng dụng.`);
         }
-        return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
+        const telegram = cat==='backup' ? undefined :
+          await sendEvidenceDocument(env,account.id,bin,name,payload.originalName || payload.name);
+        return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, telegram, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
       if (request.method === 'DELETE' && path.startsWith('/api/files/')) {
         const key = safeDecodePathParam(path.slice('/api/files/'.length));

@@ -132,7 +132,7 @@ async function sha256BytesHex(bin) {
 function classifyR2Category(key, ext) {
   const k = String(key || '').toLowerCase();
   const e = String(ext || '').toLowerCase();
-  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /_accounting_[\w-]+\.json$/i.test(k)) return 'backup';
+  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
   if (['.pdf', '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'].includes(e)) return 'docs';
   return 'evidence';
 }

@@ -139,3 +139,39 @@ function helpScreen(env, chatType, account) {
   }
   return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
 }
+
+// Only send original evidence to the account's verified private Telegram chat.
+async function sendEvidenceDocument(env, accountId, bytes, storedName, displayName) {
+  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!token) return {sent:false,error:'Chưa cấu hình bot Telegram.'};
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(),18000);
+  try {
+    const {results} = await env.DB.prepare(
+      'SELECT chat_id,telegram_user_id FROM telegram_links WHERE account_id=? LIMIT 2'
+    ).bind(accountId).all();
+    const link = results[0];
+    if (results.length!==1 || !/^[1-9]\d*$/.test(link.chat_id) || link.chat_id!==link.telegram_user_id)
+      return {sent:false,error:'Hãy liên kết một cuộc trò chuyện Telegram riêng với tài khoản này.'};
+    const check = verifyUploadBytes(storedName,'',bytes);
+    if (!check.ok) return {sent:false,error:check.error};
+    const candidate = String(displayName || '').split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f"\u202a-\u202e\u2066-\u2069]/g,'_').trim();
+    const filename = candidate.toLowerCase().endsWith(check.ext) && candidate.length>check.ext.length
+      ? Array.from(candidate.slice(0,-check.ext.length)).slice(0,150).join('')+candidate.slice(-check.ext.length)
+      : storedName;
+    const form = new FormData();
+    form.append('chat_id',link.chat_id);
+    form.append('document',new Blob([bytes],{type:check.contentType}),filename);
+    form.append('disable_content_type_detection','true');
+    form.append('caption','📎 Chứng từ gốc · '+bytes.byteLength+' byte');
+    const resp = await fetch('https://api.telegram.org/bot'+token+'/sendDocument',
+      {method:'POST',body:form,signal:ctrl.signal});
+    const result = await resp.json();
+    const doc = result?.result?.document;
+    if (resp.ok && result.ok && doc?.file_id && (doc.file_size==null || doc.file_size===bytes.byteLength))
+      return {sent:true};
+    return {sent:false,error:resp.status===429?'Telegram đang giới hạn lượt gửi. Hãy thử lại sau.':'Telegram chưa xác nhận tệp. Kiểm tra bot và quyền gửi tài liệu.'};
+  } catch {
+    return {sent:false,error:'Chưa nhận được xác nhận của Telegram. Kiểm tra cuộc trò chuyện trước khi gửi lại.'};
+  } finally {clearTimeout(timer);}
+}

@@ -65,7 +65,10 @@ async function verifyPassword(password, account) {
   return timingSafeEqualStr(got.hash, account.password_hash);
 }
 function safeFileName(name) {
-  return String(name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  const clean = String(name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (clean.length<=80) return clean;
+  const ext = clean.match(/\.[a-zA-Z0-9]{1,10}$/)?.[0] || '';
+  return clean.slice(0,80-ext.length)+ext;
 }
 function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

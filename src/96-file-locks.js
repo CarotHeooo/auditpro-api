@@ -22,9 +22,39 @@ async function lockedBooks(db,id){
   }
   return books;
 }
+  const evidenceMonth=value=>{
+    const raw=String(value).trim();
+    if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
+    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
+       new Date(date).toISOString().slice(0,10)!==date)return null;
+    return date.slice(0,7);
+  };
+
+// A valid sync revision cannot change entries that remain in a locked month.
+// Sort JSON object keys so re-serializing a book does not look like an edit.
+function protectedRows(book,months) {
+  const result=[];
+  for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
+    const rows=book[group]??[];
+    if(!Array.isArray(rows))throw Error('Invalid book');
+    for(const row of rows) {
+      const dates=[row.date,row.docDate,row.postingDate,row.postDate,row.period,row.periodLabel,row.month]
+        .filter(Boolean).map(evidenceMonth);
+      if(!dates.some(m=>months.has(m)))continue;
+      result.push(group+':'+JSON.stringify(row,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)
+        ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x));
+    }
+  }
+  return result.sort();
+}
+
 // A stale sync, tombstone or partial backup must not silently remove a lock.
 async function checkLockRevision(db,account,it){
   if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
+  if(it.id!=='accounting_state_v1' && it.data?.workspaceId!==undefined &&
+     it.data.workspaceId!==it.id.slice('accounting_state_ws_'.length))return null;
   const row=await db.prepare("SELECT id,data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0").bind(account.id,String(it.id)).first();
   const next=new Map(it.deleted?[]:periodBooks({id:String(it.id),data:JSON.stringify(it.data||{})}));
   try {
@@ -62,9 +92,19 @@ async function checkLockRevision(db,account,it){
       if(!saved)return false;
       fresh=JSON.parse(saved.data).state;
     }
-    for(const period of lockedMonths(prev)){
-      if(!fresh)return false;
-      if(lockedMonths(fresh).has(period))continue;
+    const prior=lockedMonths(prev);
+    if(!prior.size)continue;
+    if(!fresh)return false;
+    const retained=lockedMonths(fresh);
+    const shared=new Set([...prior].filter(p=>retained.has(p)));
+    if(shared.size){
+      try {
+        const a=protectedRows(prev,shared),b=protectedRows(fresh,shared);
+        if(a.length!==b.length||a.some((line,i)=>line!==b[i]))return false;
+      }catch{return null;}
+    }
+    for(const period of prior){
+      if(retained.has(period))continue;
       const priorIds=new Set((prev.logs||[]).map(l=>l.id));
       if(['readonly','viewer','read_only'].includes(account.role)||!fresh.logs?.some(l=>
         l.id&&!priorIds.has(l.id)&&l.action==='Mở khóa kỳ kế toán'&&
@@ -78,15 +118,6 @@ async function protectedEvidence(db,accountId,key,sha){
   if(!books.length)return false;
   const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
     typeof v==='object'?refs(v):v===key||Boolean(sha&&v===sha));
-  const evidenceMonth=value=>{
-    const raw=String(value).trim();
-    if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
-    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
-    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
-       new Date(date).toISOString().slice(0,10)!==date)return null;
-    return date.slice(0,7);
-  };
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(evidenceMonth);
   const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1' AND deleted=0").bind(accountId).first();
