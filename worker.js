@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.29 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.30 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.29';
+const VERSION = '2.4.30';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -44,7 +44,7 @@ function corsHeaders(request, env) {
 function jsonResp(data, status, request, env) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', ...corsHeaders(request, env) },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', ...corsHeaders(request, env), ...(status===429&&data?.retry_after?{'Retry-After':String(data.retry_after)}:{}) },
   });
 }
 function timingSafeEqualStr(a, b) {
@@ -246,14 +246,14 @@ async function pruneOldOperationalLogs(env) {
       env.DB.prepare('DELETE FROM login_attempts WHERE attempted_at < ?').bind(loginCutoff),
       env.DB.prepare('DELETE FROM sync_log WHERE created_at < ?').bind(logCutoff),
     ]);
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] dbCleanup'); }
 }
 
 async function writeLog(env, accountId, action, detail) {
   try {
     await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
       .bind(String(accountId || 'legacy'), String(action), String(detail || '').slice(0, 500), nowISO()).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] logWrite'); }
 }
 
 // ---------- Cloud Storage Quota, SHA-256 & Dedup (v2.4.21) ----------
@@ -300,7 +300,7 @@ async function computeStorageUsage(env, accountId) {
       else if (r.category === 'docs') docsBytes += sz;
       else evidenceBytes += sz;
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] storageEstimate'); }
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
   for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`]) {
     let cursor;
@@ -458,7 +458,7 @@ async function releaseAiRateLimitSlot(env, accountId, actionName, slotDetail) {
   try {
     await env.DB.prepare('DELETE FROM sync_log WHERE account_id = ? AND action = ? AND detail = ?')
       .bind(String(accountId), String(actionName || 'ai_chat'), String(slotDetail)).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] releaseQuota'); }
 }
 async function createSession(env, accountId) {
   const token = randomToken(32);
@@ -467,7 +467,7 @@ async function createSession(env, accountId) {
   const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
   try {
     await env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now.toISOString()).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] sessionCleanup'); }
   await env.DB.prepare(
     'INSERT INTO sessions (id, token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).bind(randomId('ses'), tokenHash, accountId, now.toISOString(), expires.toISOString(), now.toISOString()).run();
@@ -488,7 +488,7 @@ async function getSessionAccount(request, env) {
       await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
         .bind(nowISO(), row.session_id).run();
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] sessionTouch'); }
   return row;
 }
 async function readJson(request, maxBytes) {
@@ -503,7 +503,7 @@ async function readJson(request, maxBytes) {
       if (done) break;
       total += value.byteLength;
       if (total > limit) {
-        try { await reader.cancel(); } catch (_) {}
+        try { await reader.cancel(); } catch (_) { console.warn('[AuditPro] cancelReader'); }
         return { __bodyTooLarge: true, limit };
       }
       chunks.push(value);
@@ -565,6 +565,11 @@ function verifyUploadBytes(name, contentType, bin) {
   const head = Array.from(bin.slice(0, 12));
   const startsWith = (sig) => sig.every((b, i) => head[i] === b);
   const textHead = new TextDecoder('utf-8', { fatal: false }).decode(bin.slice(0, 512)).trimStart().toLowerCase();
+  if(ext==='.xml'){
+    const xml=new TextDecoder().decode(bin);
+    if(xml.includes('\0')||/<\s*(?:[\w.-]+:)?(?:svg|script|html|iframe|object|embed)\b|<!doctype\b|<\?xml-stylesheet\b/i.test(xml))
+      return {ok:false,error:'XML chứa nội dung không được hỗ trợ.'};
+  }
   // Chặn tuyệt đối HTML / SVG / script giả mạo
   if (/^<!doctype\s+html|^<html|^<script|^<svg|^<\?php/.test(textHead)) {
     return { ok: false, error: 'Nội dung file chứa mã HTML/SVG/script bị chặn.' };
@@ -644,7 +649,7 @@ async function notifyAccount(ctx, env, accountId, text) {
       const res = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
         .bind(accountId).all();
       for (const r of (res.results || [])) await sendTelegramTo(env, r.chat_id, text);
-    } catch (_) {}
+    } catch (_) { console.warn('[AuditPro] notifyTelegram'); }
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(p);
 }
@@ -1074,7 +1079,9 @@ async function loadAccountingSnapshot(env, account) {
   const dedicated=await env.DB.prepare("SELECT data,updated_at,deleted FROM records WHERE account_id=? AND store='app_state' AND id=?")
     .bind(account.id,'accounting_state_ws_'+activeWsId).first();
   if(dedicated?.deleted)return null;
-  const st=dedicated?JSON.parse(dedicated.data).state:parsed.states[activeWsId];
+  let st;
+  try{st=dedicated?JSON.parse(dedicated.data).state:parsed.states[activeWsId];}
+  catch{return null;}
   if (!st || typeof st !== 'object') return null;
   const wsMeta = Array.isArray(parsed.workspaces) ? parsed.workspaces.find((w) => w && w.id === activeWsId) : null;
   const wsName = (wsMeta && wsMeta.name) ? String(wsMeta.name) : (activeWsId === 'default' ? 'Hồ sơ mặc định' : activeWsId);
@@ -1088,6 +1095,7 @@ async function loadAccountingSnapshot(env, account) {
   const inPeriod = d => isIsoDateTg(d) && (!pStart || d>=pStart) && (!pEnd || d<=pEnd);
   function vatPaymentKind(method) {
     const s = String(method || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
+    if(/^(?:thanh toan\s+)?khong dung tien mat[.]?$/.test(s))return 'noncash';
     if (/\b(chua|khong|not|unpaid)\b/.test(s)) return 'pending';
     const bank = /^(?:tk\s*)?112\d*$|chuyen\s*khoan|ngan\s*hang|\bbank\b|\bck\b/.test(s);
     const cash = /^(?:tk\s*)?111\d*$|\btm\b|tien\s*mat|\bcash\b/.test(s);
@@ -1097,7 +1105,7 @@ async function loadAccountingSnapshot(env, account) {
   function periodVat(rows) {
     const seenInv = new Set();
     const isCashMethodTg = m => vatPaymentKind(m)==='cash';
-    const isBankMethodTg = m => vatPaymentKind(m)==='bank';
+    const isBankMethodTg = m => ['bank','noncash'].includes(vatPaymentKind(m));
     const normSellerDayTg = (v) => {
       const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
       return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
@@ -1375,7 +1383,7 @@ async function aiScreen(env, account, question) {
         `BT lệch=${accSnap.unbalancedCount}.`
       );
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] accountingNotification'); }
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;
@@ -1422,6 +1430,9 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
     { command: 'whoami', description: 'Tài khoản đang liên kết' },
     { command: 'unlink', description: 'Hủy liên kết chat này' },
     { command: 'tongquan', description: 'Tổng quan số liệu' },
+    { command: 'ketoan', description: 'Tổng quan kế toán' },
+    { command: 'thue', description: 'Thuế GTGT' },
+    { command: 'soatloi', description: 'Soát lỗi kế toán' },
     { command: 'kiemtoan', description: 'Danh sách cuộc kiểm toán' },
     { command: 'phathien', description: 'Danh sách phát hiện' },
     { command: 'tailieu', description: 'Tài liệu và bằng chứng' },
@@ -1436,6 +1447,9 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
   ] });
   lines.push(`${cmds.ok ? '✅' : '❌'} Danh sách lệnh khi gõ /`, '', 'Xong. Gõ /menu để thao tác.');
   return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
+}
+function readOnlyAccount(account){
+  return ['readonly','viewer','read_only'].includes(String(account?.role).trim().toLowerCase());
 }
 async function getLinkedAccount(env, chatId) {
   const row = await env.DB.prepare(
@@ -1465,6 +1479,8 @@ async function routeTelegramCallback(env, account, data, chatType) {
     return { text: 'Mã mục này quá dài cho nút bấm Telegram. Hãy mở AuditPro để xem mục đó.',
       keyboard: { inline_keyboard: [menuRow()] } };
   }
+  if(readOnlyAccount(account)&&(data==='backup_now'||data.startsWith('fs:')))
+    return {text:'Tài khoản chỉ được xem dữ liệu.',keyboard:{inline_keyboard:[menuRow()]}};
   if (data === 'backup_now') {
     const b = await createSnapshotBackup(env, account, 'Tạo từ Telegram');
     return backupsScreen(env, account, `✅ Đã tạo backup <code>${esc(b.id)}</code> gồm ${b.recordCount} bản ghi.`);
@@ -1620,7 +1636,11 @@ async function processTelegramUpdate(request,env,update){
       return new Response('OK');
     }
     if (!account) {
-      if (msg.photo || msg.document) {
+      if(readOnlyAccount(account)&&(msg.photo||msg.document||['/taobackup','/taophathien','/ghichu'].includes(cmd))){
+      await sendTelegramTo(env,chatId,'Tài khoản chỉ được xem dữ liệu.');
+      return new Response('OK');
+    }
+    if (msg.photo || msg.document) {
         await sendTelegramTo(env, chatId, 'Chat này chưa liên kết tài khoản nên bot chưa lưu file. Gõ /menu để xem cách liên kết.');
         return new Response('OK');
       }
@@ -1631,6 +1651,10 @@ async function processTelegramUpdate(request,env,update){
 
     if (chatType !== 'private' || (account.telegram_user_id && msg.from && String(msg.from.id) !== String(account.telegram_user_id))) {
       await sendTelegramTo(env, chatId, '⛔ Tài khoản Telegram không khớp người liên kết hoặc không phải chat riêng.');
+      return new Response('OK');
+    }
+    if(readOnlyAccount(account)&&(msg.photo||msg.document||['/taobackup','/taophathien','/ghichu'].includes(cmd))){
+      await sendTelegramTo(env,chatId,'Tài khoản chỉ được xem dữ liệu.');
       return new Response('OK');
     }
     if (msg.photo || msg.document) {
@@ -1699,6 +1723,7 @@ async function handleBootstrap(request, env) {
     return jsonResp({ error: 'Sai AUTH_TOKEN. Chỉ dùng AUTH_TOKEN một lần để tạo admin đầu tiên.' }, 401, request, env);
   }
   const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
   const username = String(body.username || '').trim().toLowerCase();
   const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
   const password = String(body.password || '');
@@ -1721,6 +1746,7 @@ async function handleBootstrap(request, env) {
 }
 async function handleLogin(request, env) {
   const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
   const username = String(body.username || '').trim().toLowerCase();
   const password = String(body.password || '');
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -1780,6 +1806,7 @@ async function handleAdminUsers(request, env, account, path) {
   }
   if (request.method === 'POST' && path === '/api/admin/users') {
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const username = String(body.username || '').trim().toLowerCase();
     const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
     const password = String(body.password || '');
@@ -1811,6 +1838,7 @@ async function handleAdminUsers(request, env, account, path) {
   if (request.method === 'POST' && m[2]) {
     if (target.id === account.id) return jsonResp({ error: 'Admin tự đổi mật khẩu trong phần Tài khoản.' }, 400, request, env);
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const password = String(body.password || '');
     if (!validPassword(password)) return jsonResp({ error: 'Mật khẩu tạm phải từ 8 ký tự.' }, 400, request, env);
     const pw = await hashPassword(password); const now = nowISO();
@@ -1828,6 +1856,7 @@ async function handleAdminUsers(request, env, account, path) {
   }
   if (request.method === 'PATCH' && !m[2]) {
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const displayName = body.display_name === undefined
       ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
     let disabled = Boolean(target.disabled);
@@ -1889,6 +1918,7 @@ async function paymentApprovals(request,env,account,url){
   const get=request.method==='GET';
   if(!get&&request.method!=='POST')return reply({error:'Sai phương thức'},405);
   const b=get?{}:await readJson(request,4096)||{};
+  if(b.__bodyTooLarge)return reply({error:'Dữ liệu duyệt chi vượt 4096 byte.'},413);
   const company=get?url.searchParams.get('company'):b.company;
   if(get&&!company)return reply({teams,actor});
   const team=teams.find(x=>x.company===company);
@@ -1997,7 +2027,7 @@ function checkProviderLimit(res){
 }
 async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {
   const rawImgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
-  const imgs = rawImgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
+  const imgs = rawImgs.map(url=>typeof url==='string'?url.replace(/\s/g,'').replace(/^data:image\/([a-z]+);base64,/i,(_,ext)=>'data:image/'+ext.toLowerCase()+';base64,'):url).filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
   if (rawImgs.length > 0 && imgs.length < rawImgs.length) {
     throw new Error('Ảnh đính kèm không hợp lệ hoặc sai định dạng (chỉ nhận data:image/(png|jpeg|webp|gif);base64,...) — từ chối chạy kiểu text-only.');
   }
@@ -2107,8 +2137,15 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
 }
 
 // Periods come from the account's persisted D1 books, never from DELETE parameters.
+function readProtectedBook(raw){
+  try{
+    const value=JSON.parse(raw);
+    if(value&&typeof value==='object'&&!Array.isArray(value))return value;
+  }catch{ /* stop destructive operations on corrupted evidence */ }
+  throw Object.assign(Error('Book unreadable'),{code:'BOOK_UNREADABLE'});
+}
 function periodBooks(row) {
-  const data=JSON.parse(row.data);
+  const data=readProtectedBook(row.data);
   if(row.id==='accounting_state_v1')return Object.entries(data.states||{default:data.state||data});
   return [[row.id.slice('accounting_state_ws_'.length),data.state||data]];
 }
@@ -2198,7 +2235,7 @@ async function checkLockRevision(db,account,it){
       const saved=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0")
         .bind(account.id,'accounting_state_ws_'+ws).first();
       if(!saved)return false;
-      fresh=JSON.parse(saved.data).state;
+      fresh=readProtectedBook(saved.data).state;
     }
     const prior=lockedMonths(prev);
     if(!prior.size)continue;
@@ -2241,7 +2278,7 @@ async function protectedEvidence(db,accountId,key,sha){
       if(refs(row))scans.push(row);
     }
   }
-  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
+  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>readProtectedBook(r.data)).filter(refs);
   let identified=false;
   for(const {ws,state,months} of books){
     const applies=r=>!(r.profileId||r.workspaceId)||(r.profileId||r.workspaceId)===ws;
@@ -2274,7 +2311,17 @@ async function lawMetadata([code,url]){
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),8000);
   try{
-    const response=await fetch(url,{redirect:'error',signal:controller.signal,cache:'no-store'});
+    let target=new URL(url),response;
+    for(let hop=0;hop<=3;hop++){
+      response=await fetch(target.href,{redirect:'manual',signal:controller.signal,cache:'no-store'});
+      if(![301,302,303,307,308].includes(response.status))break;
+      const location=response.headers.get('location');
+      if(!location)throw Error();
+      const next=new URL(location,target);
+      if(next.origin!==target.origin||next.username||next.password)throw Error();
+      await response.body?.cancel();
+      target=next;
+    }
     if(!response.ok||!response.headers.get('content-type')?.includes('text/html'))throw Error();
     const stream=response.body.getReader(),decoder=new TextDecoder();
     let html='',size=0;
@@ -2290,8 +2337,11 @@ async function lawMetadata([code,url]){
     const text=html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,' ').replace(/<[^>]*>|&nbsp;/g,' ').replace(/\s+/g,' ');
     const pos=text.indexOf(code);
     if(!title||pos<0||!title.includes(code))throw Error();
-    const date=text.slice(pos).match(/(?:Ngày có hiệu lực|Hiệu lực)\s*:?\s*(\d{2}[-/]\d{2}[-/]\d{4})/i)?.[1];
+    const section=text.slice(pos,pos+1800).split(/\b\d+\/\d{4}\/[A-ZĐ]{2,}(?:-[A-ZĐ]+)?/i).slice(1);
+    const date=section[0]?.match(/(?:Ngày có hiệu lực|Hiệu lực)\s*:?\s*(\d{2}[-/]\d{2}[-/]\d{4})/i)?.[1];
     if(!date)throw Error();
+    const iso=date.split(/[-/]/).reverse().join('-');
+    if(!isIsoDateTg(iso))throw Error();
     const files=Array.from(html.matchAll(/href=["']([^"'?#]+\.pdf)/gi),m=>m[1]).sort();
     return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files]))};
   }catch{return {code,url,read:false};}
@@ -2359,9 +2409,9 @@ export default {
         return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
       }
 
-      const readOnly=['readonly','viewer','read_only'].includes(String(account.role).trim().toLowerCase());
+      const readOnly=readOnlyAccount(account);
       if(readOnly && !['GET','HEAD','OPTIONS'].includes(request.method) &&
-          (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/files/'))){
+          (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/backup/')||path.startsWith('/api/files/'))){
         return jsonResp({code:'READ_ONLY',error:'Tài khoản chỉ được xem dữ liệu.'},403,request,env);
       }
 
@@ -2554,8 +2604,11 @@ export default {
         if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        if (meta.r2_key) {
+          try { await env.FILES.delete(meta.r2_key); }
+          catch (_) { return jsonResp({code:'BACKUP_DELETE_FAILED',error:'Chưa xác nhận xóa tệp sao lưu. Vui lòng thử lại.'},503,request,env); }
+        }
         await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
-        if (meta.r2_key) { try { await env.FILES.delete(meta.r2_key); } catch (_) {} }
         await writeLog(env, account.id, 'backup_delete', id);
         return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
       }
@@ -2583,7 +2636,8 @@ export default {
             const isAcctBackup = /^\d+_[0-9a-f]+_accounting_[\w-]+\.json$/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
-            try { await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(k, account.id).run(); } catch (_) {}
+            try { await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(k, account.id).run(); }
+            catch (_) { return jsonResp({code:'PARTIAL_DELETE',error:'Đã xóa dữ liệu một phần. Chưa cập nhật được danh mục tệp Cloud.'},503,request,env); }
             deletedFiles++;
           }
           cursor = listed.truncated ? listed.cursor : undefined;
@@ -2819,7 +2873,7 @@ export default {
             usage: beforeUsage,
           }, 507, request, env);
         }
-        const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
+        const _rand = crypto.randomUUID().slice(0,8);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
         const inserted=await env.DB.prepare(
@@ -2954,14 +3008,7 @@ export default {
         // Kiểm tra provider + vision trước rồi mới giữ slot hạn mức để tránh trừ lượt oan.
         const rl = await checkAiRateLimit(env, account.id, 'ai_chat');
         if (!rl.ok) {
-          return new Response(JSON.stringify({ error: rl.msg, code: 'RATE_LIMITED', retry_after: rl.retryAfter }), {
-            status: 429,
-            headers: {
-              ...corsHeaders(request, env),
-              'Content-Type': 'application/json; charset=utf-8',
-              'Retry-After': String(rl.retryAfter || 60),
-            },
-          });
+          return jsonResp({error:rl.msg,code:'RATE_LIMITED',retry_after:rl.retryAfter||60},429,request,env);
         }
         const modelFor = (p) => (hasImages && p.vision_model) ? p.vision_model : p.default_model;
         const ordered = [];
@@ -3012,7 +3059,7 @@ export default {
           return jsonResp({error:'Hết thời gian xử lý AI. Hãy thử lại với dữ liệu ngắn hơn.',code:'AI_TIMEOUT',tried},504,request,env);
         if(lastErr?.code==='PROVIDER_LIMIT'){
           const retry=lastErr.retryAfter;
-          return new Response(JSON.stringify({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried}),{status:429,headers:{...corsHeaders(request,env),'Content-Type':'application/json','Retry-After':String(retry)}});
+          return jsonResp({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried},429,request,env);
         }
         return jsonResp({
           error: hasImages
@@ -3025,6 +3072,7 @@ export default {
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
     } catch (err) {
+      if(err?.code==='BOOK_UNREADABLE')return jsonResp({code:err.code,error:'Không đọc được dữ liệu bảo vệ kỳ. Đã dừng thao tác, cần đối chiếu bản sao.'},409,request,env);
       if(err?.code==='STORAGE_QUOTA_95')return jsonResp({error:err.message,code:err.code},507,request,env);
       console.error('Worker API error:', err && err.stack ? err.stack : err);
       return jsonResp({ error: 'Lỗi server nội bộ. Vui lòng thử lại sau.', code: 'INTERNAL_ERROR' }, 500, request, env);
