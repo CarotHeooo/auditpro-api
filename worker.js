@@ -433,13 +433,14 @@ async function checkAiRateLimit(env, accountId, actionName) {
     ).run();
     const changed = Number((ins && ins.meta && ins.meta.changes) || 0);
     if (changed > 0) return { ok: true, slotDetail, action: act };
-    const rMin = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
-    ).bind(accId, minSince).first();
-    if (Number((rMin && rMin.c) || 0) >= AI_RATE_LIMIT_PER_MIN) {
-      return { ok: false, retryAfter: 60, msg: `Bạn đã gọi AI quá ${AI_RATE_LIMIT_PER_MIN} lần/phút. Vui lòng chờ khoảng 1 phút rồi thử lại.` };
-    }
-    return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
+    // Window is rolling. Use the event that must expire, even when both limits apply.
+    const rows=(await env.DB.prepare(
+      "SELECT created_at FROM sync_log WHERE account_id=? AND action IN ('ai_chat','telegram_ai') AND created_at>=? ORDER BY created_at DESC LIMIT ?"
+    ).bind(accId,daySince,AI_RATE_LIMIT_PER_DAY).all()).results;
+    const wait=(count,ms)=>rows.length<count?0:Math.max(0,Math.ceil((Date.parse(rows[count-1].created_at)+ms-nowMs+1)/1000));
+    const minute=wait(AI_RATE_LIMIT_PER_MIN,60000),day=wait(AI_RATE_LIMIT_PER_DAY,86400000);
+    const retryAfter=Math.max(1,minute,day);
+    return {ok:false,retryAfter,msg:'Đã đạt hạn mức AI '+(day?'24 giờ':'theo phút')+'. Thử lại sau '+retryAfter+' giây.'};
   } catch (_) {
     return { ok: false, retryAfter: 30, msg: 'Không kiểm tra được hạn mức AI lúc này. Vui lòng thử lại sau.' };
   }
@@ -1307,10 +1308,12 @@ async function aiScreen(env, account, question) {
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;
+  const deadline=Date.now()+35000;
   for (const p of providers) {
+    if(Date.now()>=deadline)break;
     try {
       const aiOut = await callCloudAiProvider(env, {
-        provider: p.provider, model: p.default_model, system, userText,
+        provider: p.provider, model: p.default_model, system, userText, deadline,
         imagesBase64: [], maxTokens: 1200, temperature: 0.2,
       });
       const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
@@ -1891,14 +1894,24 @@ function getCloudAiProviders(env) {
   ];
 }
 
-async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature }) {
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 35000);
+function checkProviderLimit(res){
+  if(res.status!==429)return;
+  const header=res.headers.get('Retry-After');
+  const seconds=Number(header)||Math.ceil((Date.parse(header)-Date.now())/1000)||60;
+  throw Object.assign(Error('AI quá hạn mức'),{code:'PROVIDER_LIMIT',retryAfter:Math.max(1,Math.min(86400,Math.ceil(seconds)))});
+}
+async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {
   const rawImgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
   const imgs = rawImgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
   if (rawImgs.length > 0 && imgs.length < rawImgs.length) {
     throw new Error('Ảnh đính kèm không hợp lệ hoặc sai định dạng (chỉ nhận data:image/(png|jpeg|webp|gif);base64,...) — từ chối chạy kiểu text-only.');
   }
+  const ctrl=new AbortController();
+  const cancel=()=>ctrl.abort();
+  const timeout=()=>Object.assign(Error('Hết thời gian chờ AI.'),{code:'AI_TIMEOUT'});
+  if(signal?.aborted||Date.now()>=deadline)throw timeout();
+  signal?.addEventListener('abort',cancel,{once:true});
+  const tid=setTimeout(cancel,deadline-Date.now());
   try {
     if (provider === 'gemini') {
       const key = String(env.GEMINI_API_KEY || '').trim();
@@ -1910,7 +1923,10 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       const gemModels = Array.from(new Set([model, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'].filter(Boolean)));
       let gemErr = null;
       for (const gm of gemModels) {
+        if(ctrl.signal.aborted||Date.now()>=deadline)throw timeout();
         const gmCtrl = new AbortController();
+        const cancelModel=()=>gmCtrl.abort();
+        ctrl.signal.addEventListener('abort',cancelModel,{once:true});
         const gmTid = setTimeout(() => gmCtrl.abort(), 15000);
         try {
           const gemBase = String(env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com').trim().replace(/\/+$/, '');
@@ -1919,7 +1935,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
             body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
           });
-          const data = await res.json().catch(() => ({}));
+          checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
           if (!res.ok) {
             const msg = (data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`;
             gemErr = new Error(msg);
@@ -1932,8 +1949,10 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
           if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
+          if(err.code==='PROVIDER_LIMIT')throw err;
           gemErr = err;
         } finally {
+          ctrl.signal.removeEventListener('abort',cancelModel);
           clearTimeout(gmTid);
         }
       }
@@ -1952,7 +1971,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
         headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify({ model, max_tokens: maxTokens, temperature, system: system || '', messages: [{ role: 'user', content }] })
       });
-      const data = await res.json().catch(() => ({}));
+      checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
       if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
           return (data.content || []).map((c) => c.text || '').join('\n');
@@ -1977,16 +1997,94 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.key}` },
       body: JSON.stringify({ model, temperature, max_tokens: maxTokens, messages })
     });
-    const data = await res.json().catch(() => ({}));
+    checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
     if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
           return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
   } catch (err) {
-    if (err && err.name === 'AbortError') throw new Error(`Quá thời gian chờ AI (${provider}, 35s).`);
+    if(ctrl.signal.aborted||err?.name==='AbortError')throw timeout();
     throw err;
   } finally {
+    signal?.removeEventListener('abort',cancel);
     clearTimeout(tid);
   }
+}
+
+// Periods come from the account's persisted D1 books, never from DELETE parameters.
+function periodBooks(row) {
+  const data=JSON.parse(row.data);
+  if(row.id==='accounting_state_v1')return Object.entries(data.states||{default:data.state||data});
+  return [[row.id.slice('accounting_state_ws_'.length),data.state||data]];
+}
+function lockedMonths(book) {
+  const months=new Set();
+  for(const item of book.lockedPeriods??[]){
+    const period=typeof item==='string'?item:item?.period;
+    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(period))throw Error('Invalid period lock');
+    months.add(period);
+  }
+  return months;
+}
+async function lockedBooks(db,id){
+  const rows=(await db.prepare("SELECT id,data FROM records WHERE account_id=? AND deleted=0 AND store='app_state' AND (id='accounting_state_v1' OR substr(id,1,20)='accounting_state_ws_')").bind(id).all()).results;
+  const books=[];
+  for(const row of rows)for(const [ws,state] of periodBooks(row)){
+    const months=lockedMonths(state);
+    if(months.size)books.push({ws,state,months});
+  }
+  return books;
+}
+// A stale sync, tombstone or partial backup must not silently remove a lock.
+async function checkLockRevision(db,account,it){
+  if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
+  const row=await db.prepare("SELECT id,data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0").bind(account.id,String(it.id)).first();
+  const next=new Map(it.deleted?[]:periodBooks({id:String(it.id),data:JSON.stringify(it.data||{})}));
+  try { for(const state of next.values())lockedMonths(state); } catch { return null; }
+  if(!row)return true;
+  for(const [ws,prev] of periodBooks(row)){
+    const fresh=next.get(ws);
+    for(const period of lockedMonths(prev)){
+      if(!fresh)return false;
+      if(lockedMonths(fresh).has(period))continue;
+      const priorIds=new Set((prev.logs||[]).map(l=>l.id));
+      if(['readonly','viewer','read_only'].includes(account.role)||!fresh.logs?.some(l=>
+        l.id&&!priorIds.has(l.id)&&l.action==='Mở khóa kỳ kế toán'&&
+        l.detail?.startsWith('Đã mở khóa kỳ '+period+' bởi ')&&/• Lý do:\s*\S/.test(l.detail)))return false;
+    }
+  }
+  return true;
+}
+async function protectedEvidence(db,accountId,key,sha){
+  const books=await lockedBooks(db,accountId);
+  if(!books.length)return false;
+  const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
+    typeof v==='object'?refs(v):v===key||Boolean(sha&&v===sha));
+  const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
+    x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(d=>String(d).slice(0,7)).filter(d=>/^\d{4}-(0[1-9]|1[0-2])$/.test(d));
+  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
+  const queue=raw?JSON.parse(raw.data).queue:null;
+  const scans=(queue?.records||queue?.docs||queue||[]).filter(refs);
+  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
+  let identified=false;
+  for(const {ws,state,months} of books){
+    const applies=r=>!(r.profileId||r.workspaceId)||(r.profileId||r.workspaceId)===ws;
+    const matches=[...scans,...docs].filter(applies);
+    const ids=new Set(matches.map(r=>r.id).filter(Boolean));
+    const linked=r=>refs(r)||ids.has(r.documentId)||ids.has(String(r.sourceRef||'').replace(/^smartscan:/,''));
+    const vouchers=(state.vouchers||[]).filter(linked);
+    const voucherIds=new Set(vouchers.map(v=>v.id).filter(Boolean));
+    const journals=(state.journalEntries||[]).filter(j=>linked(j)||voucherIds.has(j.voucherId));
+    for(const row of [...matches,...vouchers,...journals]){
+      identified=true;
+      const periods=dates(row);
+      if(!periods.length||periods.some(m=>months.has(m)))return true;
+    }
+    if(refs(state)&&!vouchers.length&&!journals.length)return true;
+  }
+  // Unclassified legacy objects may predate period metadata. Require an identifiable
+  // source before physical deletion while the account has a locked book.
+  return !identified&&![...docs,...scans].some(r=>r.profileId||r.workspaceId);
 }
 
 
@@ -2236,6 +2334,7 @@ export default {
         return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
       }
       if (request.method === 'DELETE' && path === '/api/cloud-data') {
+        if((await lockedBooks(env.DB,account.id)).length)return jsonResp({code:'PERIOD_LOCKED',error:'Còn kỳ đã khóa. Không thể xóa toàn bộ dữ liệu Cloud.'},409,request,env);
         const includeAccounting = url.searchParams.get('includeAccounting') === '1';
         const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
         await env.DB.prepare('DELETE FROM records WHERE account_id = ?').bind(account.id).run();
@@ -2298,6 +2397,9 @@ export default {
           }
           const key=JSON.stringify([it.store,String(it.id)]);
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
+          const revisionAllowed=await checkLockRevision(env.DB,account,it);
+          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kỳ khóa phải có dạng YYYY-MM.'},400,request,env);
+          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
           keys.add(key);
         }
         // Never issue the same revision twice, including two writes in one millisecond.
@@ -2494,8 +2596,11 @@ export default {
         const force = url.searchParams.get('force') === '1';
         const reason = String(url.searchParams.get('reason') || '').trim().slice(0, 180);
         const meta = await env.DB.prepare(
-          'SELECT size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
+          'SELECT sha256, size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
         ).bind(key, account.id).first();
+        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256)){
+          return jsonResp({code:'PERIOD_LOCKED',error:'Tệp thuộc kỳ đã khóa hoặc chưa xác định được kỳ khi đang có sổ khóa. Kiểm tra liên kết chứng từ.'},409,request,env);
+        }
         if (meta && (Number(meta.ref_count) || 1) > 1 && !force) {
           const remaining = Number(meta.ref_count) - 1;
           await env.DB.prepare(
@@ -2599,10 +2704,13 @@ export default {
         });
         const tried = [];
         let lastErr = null;
+        const budget=Math.min(35000,Math.max(1000,Number(body.timeoutMs)||35000));
+        const deadline=Date.now()+budget;
         for (const c of ordered) {
+          if(Date.now()>=deadline||request.signal.aborted)break;
           try {
             const aiOut = await callCloudAiProvider(env, {
-              provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
+              provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature, deadline, signal:request.signal
             });
             const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
             const actualModel = (aiOut && typeof aiOut === 'object' && aiOut.actualModel) ? aiOut.actualModel : c.model;
@@ -2621,11 +2729,17 @@ export default {
             }, 200, request, env);
           } catch (err) {
             lastErr = err;
-            console.error(`AI provider ${c.provider} error:`, err && err.stack ? err.stack : err);
+            console.warn('AI provider',c.provider,err.code||'PROVIDER_ERROR');
             tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
           }
         }
         await releaseAiRateLimitSlot(env, account.id, rl.action || 'ai_chat', rl.slotDetail);
+        if(Date.now()>=deadline||request.signal.aborted||lastErr?.code==='AI_TIMEOUT')
+          return jsonResp({error:'Hết thời gian xử lý AI. Hãy thử lại với dữ liệu ngắn hơn.',code:'AI_TIMEOUT',tried},504,request,env);
+        if(lastErr?.code==='PROVIDER_LIMIT'){
+          const retry=lastErr.retryAfter;
+          return new Response(JSON.stringify({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried}),{status:429,headers:{...corsHeaders(request,env),'Content-Type':'application/json','Retry-After':String(retry)}});
+        }
         return jsonResp({
           error: hasImages
             ? ('OCR quá tải/không đọc được ảnh lúc này: ' + ((lastErr && lastErr.message) || 'mọi nhà cung cấp vision đều không phản hồi') + '. App KHÔNG chuyển sang AI text-only vì AI đó không nhìn thấy chứng từ; hãy thử lại sau ít phút hoặc nhập tay.')
