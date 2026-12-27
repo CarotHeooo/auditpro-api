@@ -9,7 +9,7 @@ async function lawMetadata([code,url]){
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),8000);
   try{
-    const response=await fetch(url,{redirect:'error',signal:controller.signal,cf:{cacheTtl:21600,cacheEverything:true}});
+    const response=await fetch(url,{redirect:'error',signal:controller.signal,cache:'no-store'});
     if(!response.ok||!response.headers.get('content-type')?.includes('text/html'))throw Error();
     const stream=response.body.getReader(),decoder=new TextDecoder();
     let html='',size=0;
@@ -33,10 +33,17 @@ async function lawMetadata([code,url]){
   finally{clearTimeout(timer);controller.abort();}
 }
 function lawWatch(){
- if(!lawCache||Date.now()>=lawCache.until){
-   const checkedAt=new Date().toISOString();
-   const promise=Promise.all(lawSources.map(lawMetadata)).then(rows=>({checkedAt,rows}));
-   lawCache={until:Date.now()+21600000,promise};
- }
- return lawCache.promise;
+  if(lawCache && Date.now()<lawCache.until)return lawCache.promise;
+  // Share the pending request. Start the TTL only after all sources settle.
+  const entry={until:Infinity};
+  entry.promise=Promise.all(lawSources.map(lawMetadata)).then(rows=>{
+    const completed=Date.now();
+    entry.until=completed+(rows.every(row=>row.read)?6*60*60*1000:60*1000);
+    return {checkedAt:new Date(completed).toISOString(),rows};
+  }).catch(error=>{
+    if(lawCache===entry)lawCache=undefined;
+    throw error;
+  });
+  lawCache=entry;
+  return entry.promise;
 }

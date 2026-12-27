@@ -50,8 +50,18 @@ async function protectedEvidence(db,accountId,key,sha){
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(d=>String(d).slice(0,7)).filter(d=>/^\d{4}-(0[1-9]|1[0-2])$/.test(d));
   const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
-  const queue=raw?JSON.parse(raw.data).queue:null;
-  const scans=(queue?.records||queue?.docs||queue||[]).filter(refs);
+  const scans=[];
+  if(raw){
+    // Unknown queue formats cannot rule out links to locked evidence.
+    let queue;
+    try{queue=JSON.parse(raw.data)?.queue;}catch{return true;}
+    const lists=Array.isArray(queue)?[queue]:[queue?.records,queue?.docs].filter(x=>x!=null);
+    if(!lists.length||!lists.every(Array.isArray))return true;
+    for(const list of lists)for(const row of list){
+      if(!row||typeof row!=='object'||Array.isArray(row))return true;
+      if(refs(row))scans.push(row);
+    }
+  }
   const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
   let identified=false;
   for(const {ws,state,months} of books){
