@@ -70,6 +70,7 @@ async function loadAccountingSnapshot(env, account) {
           : (v.vatIncluded === false || v.amountIncludesVat === false)
             ? Math.round((amt * r) / 100)
             : Math.round((amt * r) / (100 + r));
+      if(vatAmt>amt){invalidVoucherCount++;return;}
       const codeRaw = String(v.docNo || v.code || '').trim().toLowerCase().replace(/\s+/g, '');
       const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
       const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
@@ -119,6 +120,8 @@ async function loadAccountingSnapshot(env, account) {
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
   function validLine(l){
+    if([l?.debit,l?.credit].some(v=>v!=null&&v!==''&&
+      (!['number','string'].includes(typeof v)||!/^\d+(?:\.\d{1,2})?$/.test(String(v).trim())||!Number.isSafeInteger(Math.round(Number(v)*100)))))return false;
     const d=Number(l?.debit??0),c=Number(l?.credit??0);
     return !!String(l?.account||'').trim() && [d,c].every(x=>Number.isFinite(x)&&x>=0) && !(d&&c);
   }
@@ -142,7 +145,7 @@ async function loadAccountingSnapshot(env, account) {
         if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
       }
     });
-    totalDebit += dSum; totalCredit += cSum;
+    totalDebit += Math.round(dSum*100); totalCredit += Math.round(cSum*100);
     if (Math.round(dSum*100)!==Math.round(cSum*100)) unbalancedCount += 1;
   });
 
@@ -171,8 +174,8 @@ async function loadAccountingSnapshot(env, account) {
     revenue: Math.round(revenue),
     expenses: Math.round(expenses),
     profit: Math.round(revenue - expenses),
-    totalDebit: Math.round(totalDebit),
-    totalCredit: Math.round(totalCredit),
+    totalDebit: totalDebit/100,
+    totalCredit: totalCredit/100,
     unbalancedCount,
     invalidVoucherCount,
     vatIn, vatOut,
@@ -239,6 +242,7 @@ async function accountingTaxScreen(env, account) {
     `• Chờ xác nhận thanh toán: ${s.pendingPayCount} HĐ · VAT ${fmtVndTg(s.pendingPayVat)}`,
     `• HĐ mua trả tiền mặt (kể cả gộp ngày): <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
   ];
+  if(s.invalidVoucherCount)lines.push('⚠️ Đã loại '+s.invalidVoucherCount+' chứng từ không hợp lệ. Đối chiếu trước khi kê khai.');
   if (s.cashRiskItems.length) {
     lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
     s.cashRiskItems.forEach((x) => lines.push('– ' + esc(x)));
@@ -252,13 +256,17 @@ async function accountingTaxScreen(env, account) {
 async function accountingCheckScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
   if (!s) return accountingSummaryScreen(env, account);
+  const exactMoney=v=>{
+    const minor=Math.round(Math.abs(v)*100);
+    return (v<0?'-':'')+fmtVndTg(Math.floor(minor/100)).slice(0,-1)+(minor%100?','+String(minor%100).padStart(2,'0'):'')+'đ';
+  };
   const balanceStatus = !s.entryCount ? 'Chưa đủ dữ liệu' :
     s.unbalancedCount || Math.round(s.totalDebit*100)!==Math.round(s.totalCredit*100) ? '❌ Có bút toán lệch' :
     s.invalidEntryCount ? '⚠️ Chưa kiểm tra đủ' : '✅ Cân';
   const lines = [
     `🔎 <b>Soát lỗi kế toán nhanh — ${esc(s.wsName)}</b>`,
     `Kỳ: <b>${esc(s.periodLabel)}</b>`,
-    `• Cân đối Nợ/Có kỳ: ${balanceStatus} (Nợ ${fmtVndTg(s.totalDebit)} / Có ${fmtVndTg(s.totalCredit)})`,
+    `• Cân đối Nợ/Có kỳ: ${balanceStatus} (Nợ ${exactMoney(s.totalDebit)} / Có ${exactMoney(s.totalCredit)})`,
     `• Bút toán sai ngày hoặc cấu trúc đã loại: <b>${s.invalidEntryCount}</b>`,
     `• Bút toán lệch Nợ/Có: <b>${s.unbalancedCount}</b>`,
     `• Chứng từ sai số tiền/ngày/thuế suất: <b>${s.invalidVoucherCount}</b>`,
