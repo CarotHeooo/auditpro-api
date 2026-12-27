@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.29', async () => {
+test('health trả phiên bản 2.4.30', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.29');
+  assert.equal(r.data.version, '2.4.30');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -258,6 +258,7 @@ test('AI rate-limit 15/phút và 120/24 giờ (tính chung ai_chat và telegram_
   const rMin = await h.call('POST', '/api/ai/chat', { token, body: { userText: 'test limit min' } });
   assert.equal(rMin.status, 429);
   assert.equal(rMin.data.code, 'RATE_LIMITED');
+  assert.equal(rMin.headers.get('Cache-Control'),'no-store');
 
   // Chuyển các bản ghi cũ hơn 1 phút nhưng còn trong 24 giờ và nâng lên 120
   const old = new Date(Date.now() - 10 * 60 * 1000).toISOString();
@@ -464,6 +465,7 @@ test('Gemini retries share a deadline, abort upstream, release quota, and respec
  assert.equal(res.status,504);assert.equal(aborted,true);assert.ok(Date.now()-start<3000);assert.equal(calls,1);
  globalThis.fetch=async()=>{calls++;return new Response('{}',{status:429,headers:{'Retry-After':'42'}})};
  const limited=await call();assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'42');assert.equal(calls,2);
+ assert.equal(limited.headers.get('X-Content-Type-Options'),'nosniff');
  assert.equal(h.DB._db.prepare("SELECT count(*) c FROM sync_log WHERE action='ai_chat'").get().c,0);
  globalThis.fetch=async()=>Response.json({candidates:[{content:{parts:[{text:'OK'}]}}]});
  assert.equal((await call()).data.text,'OK');
@@ -604,7 +606,7 @@ test('Anthropic and OpenAI-compatible chat return a consistent response',async t
 import {readFileSync} from 'node:fs';
 // Load private helpers in an isolated test module without changing Worker exports.
 const internals=readFileSync(new URL('../worker.js',import.meta.url),'utf8')+
-  '\nexport {accountingTaxScreen,accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
+  '\nexport {MAX_JSON_BYTES,routeTelegramCallback,lawMetadata,callCloudAiProvider,accountingTaxScreen,accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
 const loadWorker=tag=>import('data:text/javascript;base64,'+Buffer.from(internals).toString('base64')+'#'+tag);
 const helpers=await loadWorker('test');
 
@@ -914,3 +916,64 @@ test('41.29 Telegram loại VAT vượt tổng tiền',async()=>assert.equal((aw
 test('41.30 Màn thuế phải nêu số hóa đơn bị loại do dữ liệu lỗi',async()=>assert.match((await snapshot40([],[{...input41,amount:-10}])).tax,/không hợp lệ/i));
 test('41.31 Không tính doanh thu từ giá trị boolean',async()=>assert.equal((await snapshot40([txn40(true,true)])).s.entryCount,0));
 test('41.32 Báo cáo nêu rõ chênh lệch dưới một đồng',async()=>assert.match((await snapshot40([txn40(100,99.99)])).check,/99,99/));
+
+test('42 backup chỉ đọc',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ for(const role of ['viewer','readonly','read_only']){
+ h.DB._db.prepare('UPDATE accounts SET role=? WHERE id=?').run(role,user.id);
+ assert.equal((await h.call('DELETE','/api/backup/test',{token})).status,403);
+ }
+});
+test('42 Telegram chỉ đọc',async()=>{
+ const h=createHarness(),{user}=await h.bootstrapAndLogin();
+ for(const op of ['fs:done:abc','backup_now'])assert.match((await helpers.routeTelegramCallback(h.env,{...user,role:'viewer'},op,'private')).text,/chỉ.*xem/i);
+});
+test('42 XML chỉ chấp nhận tài liệu thụ động',()=>{
+ const xml=x=>helpers.verifyUploadBytes('invoice.xml','application/xml',new TextEncoder().encode('<?xml version="1.0"?>'+x)).ok;
+ assert.equal(xml('<HDon/>'),true);assert.equal(xml('<svg/>'),false);
+});
+test('42 Telegram không dùng tiền mặt',async()=>assert.equal((await snapshot40([],[{...input41,paymentMethod:'Không dùng tiền mặt'}])).s.vatIn,1000000));
+for(const [path,n] of [['/api/auth/login',helpers.MAX_JSON_BYTES],['/api/approvals',4096]])test('42 quá kích thước '+path,async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ assert.equal((await h.call('POST',path,{token,body:{extra:'x'.repeat(n+1)}})).status,413);
+});
+test('42 Không lấy hiệu lực từ văn bản khác',async t=>{
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ globalThis.fetch=async()=>new Response('<title>174/2025/NĐ-CP</title><p>22/2026/NĐ-CP Ngày có hiệu lực 01-01-2026</p>',{headers:{'content-type':'text/html'}});
+ assert.equal((await helpers.lawMetadata(['174/2025/NĐ-CP','https://vanban.chinhphu.vn/'])).read,false);
+});
+test('42 Giữ mục sao lưu để thử lại khi R2 lỗi',async t=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const b=await h.call('POST','/api/backup',{token,body:{audits:[],findings:[]}});
+ assert.equal(b.status,201);
+ const path='/api/backup/'+b.data.id;
+ const files=h.env.FILES,del=files.delete;
+ files.delete=async()=>{throw Error('Offline')};
+ assert.equal((await h.call('DELETE',path,{token})).status,503);
+ assert.equal((await h.call('GET',path,{token})).status,200);
+ files.delete=del;
+ assert.equal((await h.call('DELETE',path,{token})).status,200);
+ assert.equal((await h.call('GET',path,{token})).status,404);
+});
+test('42 Ảnh có xuống dòng đến cả hai provider',async t=>{
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ for(const provider of ['gemini','anthropic']){
+  let sent;
+  globalThis.fetch=async(_,opts)=>{
+   sent=opts.body;
+   return Response.json(provider==='gemini'?{candidates:[{content:{parts:[{text:'ok'}]}}]}:{content:[{type:'text',text:'ok'}]});
+  };
+  await helpers.callCloudAiProvider({GEMINI_API_KEY:'mock',ANTHROPIC_API_KEY:'mock'},{provider,model:'test',userText:'ok',imagesBase64:['data:image/png;base64,YW\nJj'],maxTokens:100});
+  assert.match(sent,/"data":"YWJj"/);
+ }
+});
+test('42 Chỉ theo chuyển hướng cùng nguồn văn bản',async t=>{
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ const source=['174/2025/NĐ-CP','https://vanban.chinhphu.vn/'];
+ for(const location of ['/next','https://example.org/next']){
+  let calls=0;
+  globalThis.fetch=async()=>++calls===1?new Response(null,{status:302,headers:{location}}):new Response('<title>174/2025/NĐ-CP</title>Ngày có hiệu lực 01-07-2025',{headers:{'content-type':'text/html'}});
+  assert.equal((await helpers.lawMetadata(source)).read,location==='/next');
+  assert.equal(calls,location==='/next'?2:1);
+ }
+});
