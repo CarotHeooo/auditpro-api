@@ -117,10 +117,19 @@ async function loadAccountingSnapshot(env, account) {
   const {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount}=periodVat(vouchers.filter(v=>!isIsoDateTg(v.docDate)||inPeriod(v.docDate)));
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
-  let totalDebit = 0, totalCredit = 0;
+  let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
+  function validLine(l){
+    const d=Number(l?.debit??0),c=Number(l?.credit??0);
+    return !!String(l?.account||'').trim() && [d,c].every(x=>Number.isFinite(x)&&x>=0) && !(d&&c);
+  }
   entries.forEach((e) => {
+    if(!isIsoDateTg(e.date)){invalidEntryCount++;return;}
     if (!inPeriod(e.date)) return;
     const lines = Array.isArray(e.lines) ? e.lines : [];
+    if(lines.length<2||!lines.every(validLine)||!lines.some(l=>Number(l.debit)>0||Number(l.credit)>0)){
+      invalidEntryCount++;return;
+    }
+    entryCount++;
     const closing = e.isClosing===true || lines.some(ln=>String(ln?.account||'').startsWith('911'));
     let dSum = 0, cSum = 0;
     lines.forEach((ln) => {
@@ -134,7 +143,7 @@ async function loadAccountingSnapshot(env, account) {
       }
     });
     totalDebit += dSum; totalCredit += cSum;
-    if (Math.abs(dSum - cSum) > 1) unbalancedCount += 1;
+    if (Math.round(dSum*100)!==Math.round(cSum*100)) unbalancedCount += 1;
   });
 
   // Cùng quy tắc kết chuyển với web (computeVatCarryForward).
@@ -158,7 +167,7 @@ async function loadAccountingSnapshot(env, account) {
     wsName, regime, periodLabel,
     updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
     voucherCount: vouchers.filter(v=>inPeriod(v.docDate)).length,
-    entryCount: entries.filter(e=>inPeriod(e.date)).length,
+    entryCount, invalidEntryCount,
     revenue: Math.round(revenue),
     expenses: Math.round(expenses),
     profit: Math.round(revenue - expenses),
@@ -203,10 +212,13 @@ async function accountingSummaryScreen(env, account) {
       : `→ Còn được khấu trừ GTGT: <b>${fmtVndTg(s.vatCredit)}</b>`,
   ];
   if (!s.entryCount) lines.splice(4,3,'Chưa có bút toán đã ghi trong kỳ. Chưa đủ dữ liệu tính kết quả kinh doanh.');
-  if (!s.entryCount && !s.voucherCount) return {text:lines.slice(0,5).join('\n'),keyboard:accKeyboard()};
+  if(s.invalidEntryCount)lines.push('⚠️ '+s.invalidEntryCount+' bút toán sai ngày hoặc dòng hạch toán đã loại. Cần kiểm tra sổ.');
+  if(s.invalidVoucherCount)lines.push('⚠️ '+s.invalidVoucherCount+' chứng từ không hợp lệ. Kiểm tra ngày, số tiền và thuế suất.');
+  if(s.pendingPayCount)lines.push('⚠️ '+s.pendingPayCount+' hóa đơn chờ xác nhận thanh toán, VAT '+fmtVndTg(s.pendingPayVat));
+  if (!s.entryCount && !s.voucherCount) return {text:[...lines.slice(0,5),...lines.slice(8)].join('\n'),keyboard:accKeyboard()};
   if (s.cashRiskCount || s.dupCount || s.unbalancedCount) {
     lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ ≥5tr TM • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
-  } else {
+  } else if(!s.invalidEntryCount&&!s.invalidVoucherCount&&!s.pendingPayCount){
     lines.push('', '✅ Chưa phát hiện cờ cảnh báo lớn trong kỳ.');
   }
   if (s.updatedAt) lines.push(`<i>Đồng bộ gần nhất: ${esc(s.updatedAt.slice(0, 16).replace('T', ' '))} UTC</i>`);
@@ -240,11 +252,14 @@ async function accountingTaxScreen(env, account) {
 async function accountingCheckScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
   if (!s) return accountingSummaryScreen(env, account);
-  const balOk = Math.abs(s.totalDebit - s.totalCredit) <= 1;
+  const balanceStatus = !s.entryCount ? 'Chưa đủ dữ liệu' :
+    s.unbalancedCount || Math.round(s.totalDebit*100)!==Math.round(s.totalCredit*100) ? '❌ Có bút toán lệch' :
+    s.invalidEntryCount ? '⚠️ Chưa kiểm tra đủ' : '✅ Cân';
   const lines = [
     `🔎 <b>Soát lỗi kế toán nhanh — ${esc(s.wsName)}</b>`,
     `Kỳ: <b>${esc(s.periodLabel)}</b>`,
-    `• Cân đối Nợ/Có kỳ: ${balOk ? '✅ Cân' : '❌ Lệch'} (Nợ ${fmtVndTg(s.totalDebit)} / Có ${fmtVndTg(s.totalCredit)})`,
+    `• Cân đối Nợ/Có kỳ: ${balanceStatus} (Nợ ${fmtVndTg(s.totalDebit)} / Có ${fmtVndTg(s.totalCredit)})`,
+    `• Bút toán sai ngày hoặc cấu trúc đã loại: <b>${s.invalidEntryCount}</b>`,
     `• Bút toán lệch Nợ/Có: <b>${s.unbalancedCount}</b>`,
     `• Chứng từ sai số tiền/ngày/thuế suất: <b>${s.invalidVoucherCount}</b>`,
     `• Hóa đơn nghi trùng: <b>${s.dupCount}</b> (VAT tạm loại ${fmtVndTg(s.dupVat)})`,
