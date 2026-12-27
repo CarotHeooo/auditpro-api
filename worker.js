@@ -2063,8 +2063,18 @@ async function protectedEvidence(db,accountId,key,sha){
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(d=>String(d).slice(0,7)).filter(d=>/^\d{4}-(0[1-9]|1[0-2])$/.test(d));
   const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
-  const queue=raw?JSON.parse(raw.data).queue:null;
-  const scans=(queue?.records||queue?.docs||queue||[]).filter(refs);
+  const scans=[];
+  if(raw){
+    // Unknown queue formats cannot rule out links to locked evidence.
+    let queue;
+    try{queue=JSON.parse(raw.data)?.queue;}catch{return true;}
+    const lists=Array.isArray(queue)?[queue]:[queue?.records,queue?.docs].filter(x=>x!=null);
+    if(!lists.length||!lists.every(Array.isArray))return true;
+    for(const list of lists)for(const row of list){
+      if(!row||typeof row!=='object'||Array.isArray(row))return true;
+      if(refs(row))scans.push(row);
+    }
+  }
   const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
   let identified=false;
   for(const {ws,state,months} of books){
@@ -2098,7 +2108,7 @@ async function lawMetadata([code,url]){
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),8000);
   try{
-    const response=await fetch(url,{redirect:'error',signal:controller.signal,cf:{cacheTtl:21600,cacheEverything:true}});
+    const response=await fetch(url,{redirect:'error',signal:controller.signal,cache:'no-store'});
     if(!response.ok||!response.headers.get('content-type')?.includes('text/html'))throw Error();
     const stream=response.body.getReader(),decoder=new TextDecoder();
     let html='',size=0;
@@ -2122,12 +2132,19 @@ async function lawMetadata([code,url]){
   finally{clearTimeout(timer);controller.abort();}
 }
 function lawWatch(){
- if(!lawCache||Date.now()>=lawCache.until){
-   const checkedAt=new Date().toISOString();
-   const promise=Promise.all(lawSources.map(lawMetadata)).then(rows=>({checkedAt,rows}));
-   lawCache={until:Date.now()+21600000,promise};
- }
- return lawCache.promise;
+  if(lawCache && Date.now()<lawCache.until)return lawCache.promise;
+  // Share the pending request. Start the TTL only after all sources settle.
+  const entry={until:Infinity};
+  entry.promise=Promise.all(lawSources.map(lawMetadata)).then(rows=>{
+    const completed=Date.now();
+    entry.until=completed+(rows.every(row=>row.read)?6*60*60*1000:60*1000);
+    return {checkedAt:new Date(completed).toISOString(),rows};
+  }).catch(error=>{
+    if(lawCache===entry)lawCache=undefined;
+    throw error;
+  });
+  lawCache=entry;
+  return entry.promise;
 }
 
 
