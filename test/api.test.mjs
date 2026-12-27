@@ -1,14 +1,36 @@
-// Kiểm thử hồi quy API trên SQLite trong bộ nhớ (giả lập D1). Yêu cầu Node >= 22 (node:sqlite).
+// Kiểm thử hồi quy API trên SQLite trong bộ nhớ (giả lập D1). Node 18+ · npm install khi không có node:sqlite.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { webcrypto } from 'node:crypto';
+globalThis.crypto ??= webcrypto;
+const {DatabaseSync}=await import('node:sqlite').catch(async err=>{
+  if(err.code!=='ERR_UNKNOWN_BUILTIN_MODULE')throw err;
+  const SQL=await (await import('sql.js')).default();
+  return { DatabaseSync:class {
+    db=new SQL.Database();
+    exec(sql){this.db.run(sql);}
+    prepare(sql){
+      const db=this.db;
+      const all=(...args)=>{
+        const st=db.prepare(sql);
+        try {st.bind(args);const rows=[];while(st.step())rows.push(st.getAsObject());return rows;}
+        finally {st.free();}
+      };
+      return {all,get:(...args)=>all(...args)[0],run:(...args)=>{
+        db.run(sql,args);
+        return {changes:db.getRowsModified(),lastInsertRowid:db.exec('SELECT last_insert_rowid()')[0].values[0][0]};
+      }};
+    }
+  }};
+});
 import worker from '../worker.js';
 
 function createD1() {
   const db = new DatabaseSync(':memory:');
   const stmt = (sql, args = []) => ({
     bind: (...a) => stmt(sql, a),
-    async run() {
+    run() {
+      if(/RETURNING stamp/i.test(sql))return {success:true,results:db.prepare(sql).all(...args),meta:{changes:1}};
       const r = db.prepare(sql).run(...args);
       return { success: true, meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid || 0) } };
     },
@@ -21,7 +43,12 @@ function createD1() {
   return {
     _db: db,
     prepare: (s) => stmt(s),
-    async batch(list) { const out = []; for (const s of list) out.push(await s.run()); return out; },
+    async batch(list) {
+      const out=[];
+      db.exec('BEGIN');
+      try{ for(const s of list) out.push(s.run());db.exec('COMMIT');return Promise.all(out); }
+      catch(err){db.exec('ROLLBACK');throw err;}
+    },
     async exec(s) { db.exec(s); },
   };
 }
@@ -37,12 +64,13 @@ function createMockFiles() {
       if (!item) return null;
       return { body: item.body, httpMetadata: item.httpMetadata, text: async () => String(item.body) };
     },
-    async list({ prefix = '' } = {}) {
+    async list({ prefix = '', cursor='0', limit=1000 } = {}) {
       const objects = [];
       for (const key of map.keys()) {
         if (key.startsWith(prefix)) objects.push({key,size:Buffer.byteLength(map.get(key).body)});
       }
-      return { objects, truncated: false };
+      const end=Number(cursor)+limit;
+      return { objects:objects.slice(Number(cursor),end), truncated:objects.length>end, cursor:String(end) };
     },
   };
 }
@@ -87,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.22', async () => {
+test('health trả phiên bản 2.4.24', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.22');
+  assert.equal(r.data.version, '2.4.24');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -288,6 +316,16 @@ assert.equal(rows[0].status,'approved')
 assert.equal(rows[1].payer,c.user.id)
 assert.equal(rows[1].reviewer,b.user.id)
 assert.equal(rows[1].maker,a.user.id)
+const pc={ref:'PC3'}
+assert.equal(await post(a,'submit',pc),200)
+const prior=(await get(a,'A')).data.rows.find(r=>r.ref===pc.ref)
+assert.equal(await post(b,'reject',{...pc,reason:'thiếu',made:prior.made}),200)
+assert.equal(await post(a,'submit',{...pc,made:prior.made}),200)
+assert.equal(await post(b,'approve',{...pc,made:prior.made}),409)
+assert.equal(await post(b,'approve',pc),409)
+const current=(await get(b,'A')).data.rows.find(r=>r.ref===pc.ref)
+assert.equal(await post(b,'approve',{...pc,made:current.made}),200)
+assert.equal((await h.DB.prepare('SELECT reason FROM payment_review_history').first()).reason,'thiếu')
 })
 
 
@@ -374,6 +412,7 @@ test('Shared quota applies to backups and evidence across tenants, including pag
  assert.equal((await file()).status,201);
  size=0;
  const b=await backup();assert.equal(b.status,201);
+ assert.equal((await h.call('GET','/api/storage/usage',{token})).data.usage.d1.backups_count,1);
  const check=await h.call('GET','/api/backup/'+b.data.id,{token});
  assert.equal(check.data.checksum_sha256,b.data.checksum_sha256);
 });
@@ -521,4 +560,238 @@ test('Lock evidence is scoped to a full calendar month and cannot be silently re
  assert.equal((await push([lock])).status,200);
  assert.equal((await push([lock])).status,200);
  assert.equal((await push([{...lock,evidence:{...e,reason:'changed'}}])).status,409);
+});
+
+test('Vietnamese evidence dates, invalid dates and read-only writes',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const post=(path,body)=>h.call('POST',path,{token,body});
+ const upload=t=>post('/api/files/upload',{name:'ct.txt',contentType:'text/plain',base64:btoa(t)});
+ const vouchers=[];
+ for(const docDate of ['30/11/2026','2/12/2026','31/11/2026']){
+   const r=await upload(docDate);
+   vouchers.push({id:docDate,docDate,r2_key:r.data.key});
+ }
+ const del=i=>h.call('DELETE','/api/files/'+encodeURIComponent(vouchers[i].r2_key),{token});
+ const items=[{store:'app_state',id:'accounting_state_ws_A',data:{state:{lockedPeriods:['2026-12'],vouchers}}}];
+ assert.equal((await post('/api/sync/push',{items})).status,200);
+ for(const role of ['readonly','viewer','read_only']){
+   h.DB._db.prepare('UPDATE accounts SET role=? WHERE id=?').run(role,user.id);
+   assert.equal((await post('/api/sync/push',{items})).status,403);
+   assert.equal((await upload('new')).status,403);
+   assert.equal((await del(0)).status,403);
+   assert.equal((await h.call('GET','/api/files',{token})).status,200);
+ }
+ h.DB._db.prepare("UPDATE accounts SET role='admin' WHERE id=?").run(user.id);
+ assert.equal((await del(0)).status,200);
+ assert.equal((await del(1)).status,409);
+ assert.equal((await del(2)).status,409);
+});
+
+test('Anthropic and OpenAI-compatible chat return a consistent response',async t=>{
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ for(const provider of ['anthropic','groq']){
+  const h=createHarness({[provider.toUpperCase()+'_API_KEY']:'dummy'}),{token}=await h.bootstrapAndLogin();
+  globalThis.fetch=async()=>Response.json(provider==='anthropic'?{content:[{text:'OK'}]}:{choices:[{message:{content:'OK'}}]});
+  const r=await h.call('POST','/api/ai/chat',{token,body:{provider,userText:'Test'}});
+  assert.equal(r.status,200);
+  assert.equal(r.data.provider,provider);
+  assert.equal(r.data.text,'OK');
+  assert.equal(r.data.fallback_used,false);
+  assert.equal(typeof r.data.model,'string');
+ }
+});
+
+import {readFileSync} from 'node:fs';
+// Load private helpers in an isolated test module without changing Worker exports.
+const internals=readFileSync(new URL('../worker.js',import.meta.url),'utf8')+
+  '\nexport {loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
+const loadWorker=tag=>import('data:text/javascript;base64,'+Buffer.from(internals).toString('base64')+'#'+tag);
+const helpers=await loadWorker('test');
+
+test('Telegram cash counted once, pending separated, dedicated ledger preferred',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const voucher=(code,paymentMethod,amount=11000000)=>({id:code,code,docDate:'2026-12-02',type:'Hóa đơn đầu vào',amount,vatRate:10,paymentMethod,party:'ABC'});
+ const book={vouchers:[voucher('A','Tiền mặt')]};
+ const push=async(id,data)=>assert.equal((await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id,data}]}})).data.upserted,1);
+ await push('accounting_state_v1',{activeWorkspaceId:'default',states:{default:book}});
+ const snap=()=>helpers.loadAccountingSnapshot(h.env,user);
+ let s=await snap();
+ assert.deepEqual([s.cashRiskCount,s.vatAtRisk,s.vatIn],[1,1000000,0]);
+ await push('accounting_state_ws_default',{workspaceId:'default',state:{vouchers:[voucher('B','1111',3300000),voucher('C','1111',3300000),voucher('D','1121'),voucher('E','TM/CK')]}});
+ s=await snap();
+ assert.deepEqual([s.cashRiskCount,s.vatAtRisk,s.vatIn,s.pendingPayCount,s.pendingPayVat],[2,600000,1000000,1,1000000]);
+ const d1=(await h.call('GET','/api/storage/usage',{token})).data.usage.d1;
+ assert.equal(d1.records_count,2);
+ assert.ok(d1.approx_bytes>=Buffer.byteLength(JSON.stringify(book)));
+});
+
+test('Telegram attachments, durable receipt, log filter and balanced HTML',async t=>{
+ const h=createHarness({TELEGRAM_BOT_TOKEN:'test'}),{user}=await h.bootstrapAndLogin();
+ assert.equal(await helpers.isDuplicateTgUpdate(h.DB,123),false);
+ assert.equal(await (await loadWorker('restart')).isDuplicateTgUpdate(h.DB,123),true);
+ await h.DB.prepare("INSERT INTO sync_log(account_id,action,detail,created_at) VALUES(?,'ai','reserved:rl_test',?)").bind(user.id,new Date().toISOString()).run();
+ assert.doesNotMatch((await helpers.logsScreen(h.env,user)).text,/reserved:/);
+ const msg=helpers.telegramHtml('<b><i>'+'&amp;'.repeat(1000)+'</i></b>');
+ assert.match(msg,/^(?:<b><i>)(?:&amp;)+…<\/i><\/b>$/);
+ assert.ok(msg.length<=4096);
+ const enc=new TextEncoder();
+ assert.ok(helpers.verifyUploadBytes('data.csv','application/vnd.ms-excel',enc.encode('a,b\n1,2')).ok);
+ const orig=globalThis.fetch;
+ t.after(()=>globalThis.fetch=orig);
+ let buf=new Uint8Array([255,216,255,224,0,0,0,0,0,0,255,217]);
+ globalThis.fetch=async url=>String(url).includes('/file/bot')?new Response(buf):Response.json({ok:true,result:{file_path:'sample'}});
+ await helpers.handleTelegramFile(h.env,user,{photo:[{file_id:'abc'}],caption:'Hoa don so 1.5'},'123');
+ buf=enc.encode('%PDF-1.4\n%%EOF');
+ await helpers.handleTelegramFile(h.env,user,{document:{file_id:'xyz',file_name:'abc.pdf'}},'123');
+ assert.deepEqual([...h.FILES._map.keys()].map(k=>k.split('.').pop()),['jpg','pdf']);
+});
+
+test('Sync atomic rollback and composite cursor across multiple pages',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const push=ids=>h.call('POST','/api/sync/push',{token,body:{items:ids.map(id=>({store:'audits',id,data:{id}}))}});
+ await h.DB.exec("CREATE TRIGGER stop_one BEFORE INSERT ON records WHEN NEW.id='stop' BEGIN SELECT RAISE(ABORT,'rollback'); END");
+ assert.equal((await push(['first','stop'])).status,500);
+ assert.equal(await h.DB.prepare('SELECT count(*) n FROM records').first('n'),0);
+ const a=await push(['a','b|x','c']),b=await push(['d']);
+ assert.ok(a.data.server_time<b.data.server_time);
+ let cursor='',ids=[];
+ for(let i=0;i<5;i++){
+  const page=(await h.call('GET','/api/sync/pull?limit=1&since='+encodeURIComponent(cursor),{token})).data;
+  ids.push(...page.items.map(r=>r.id));cursor=page.next_since;
+ }
+ assert.deepEqual(ids,['a','b|x','c','d']);
+});
+
+test('File pagination and concurrent references',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const upload=()=>h.call('POST','/api/files/upload',{token,body:{name:'ct.txt',contentType:'text/plain',base64:btoa('hello')}});
+ const key=(await upload()).data.key;
+ await Promise.all(Array.from({length:6},upload));
+ const refs=()=>h.DB.prepare('SELECT ref_count FROM cloud_files WHERE key=?').bind(key).first('ref_count');
+ assert.equal(await refs(),7);
+ const del=()=>h.call('DELETE','/api/files/'+encodeURIComponent(key),{token});
+ await Promise.all(Array.from({length:6},del));
+ assert.equal(await refs(),1);
+ assert.ok(h.FILES._map.has(key));
+ assert.equal((await del()).status,200);
+ assert.ok(!h.FILES._map.has(key));
+ for(let i=0;i<201;i++)await h.FILES.put('evidence/'+user.id+'/'+i,'abc');
+ const page=(await h.call('GET','/api/files',{token})).data;
+ assert.equal(page.files.length,200);
+ const next=(await h.call('GET','/api/files?cursor='+page.next_cursor,{token})).data;
+ assert.equal(next.files.length,1);
+ assert.equal(next.has_more,false);
+});
+
+test('Revoke link codes on password reset and disable, isolate login limits by IP',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const body={username:'employee',password:'password-123',role:'user',display_name:'Employee'};
+ const id=(await h.call('POST','/api/admin/users',{token,body})).data.user.id;
+ for(const reset of [true,false]){
+  await h.DB.prepare("INSERT INTO link_codes VALUES('hash',?,'2099-01-01',NULL,'2026-01-01')").bind(id).run();
+  const res=await h.call(reset?'POST':'PATCH','/api/admin/users/'+id+(reset?'/reset-password':''),{token,body:reset?{password:'temp-pass-123'}:{disabled:true}});
+  assert.equal(res.status,200);
+  assert.equal(await h.DB.prepare('SELECT count(*) n FROM link_codes').first('n'),0);
+ }
+ const key=await helpers.sha256Hex('admin|192.0.2.1');
+ for(let i=0;i<10;i++)await h.DB.prepare('INSERT INTO login_attempts(attempt_key,attempted_at,success) VALUES(?,?,0)').bind(key,new Date().toISOString()).run();
+ const login=ip=>h.call('POST','/api/auth/login',{headers:{'CF-Connecting-IP':ip},body:{username:'admin',password:'matkhau-thu-123'}});
+ assert.equal((await login('192.0.2.1')).status,429);
+ assert.equal((await login('192.0.2.2')).status,200);
+});
+
+test('Provider internal error is not returned to client',async t=>{
+ const h=createHarness({GROQ_API_KEY:'dummy'}),{token}=await h.bootstrapAndLogin();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ globalThis.fetch=async()=>Response.json({error:{message:'NEVER_LEAK'}},{status:400});
+ const res=await h.call('POST','/api/ai/chat',{token,body:{provider:'groq',userText:'Test'}});
+ assert.ok(res.status>=400);
+ assert.doesNotMatch(res.text,/NEVER_LEAK/);
+});
+
+test('Two first uploads racing before the first metadata insert share one object',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const put=h.FILES.put;
+ let release,arrivals=0;
+ const barrier=new Promise(resolve=>{release=resolve});
+ h.FILES.put=async(...args)=>{
+   await put(...args);
+   if(++arrivals===2)release();
+   await barrier;
+ };
+ const upload=()=>h.call('POST','/api/files/upload',{token,body:{name:'new.txt',contentType:'text/plain',base64:btoa('same')}});
+ const [a,b]=await Promise.all([upload(),upload()]);
+ assert.ok([a,b].every(r=>r.status>=200&&r.status<300));
+ assert.equal(a.data.key,b.data.key);
+ assert.equal(h.FILES._map.size,1);
+ assert.equal(await h.DB.prepare('SELECT ref_count FROM cloud_files').first('ref_count'),2);
+});
+
+test('PATCH disabled: explicit booleans only, string false keeps sessions and links',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const body={username:'employee',password:'password-123',role:'user',display_name:'Employee'};
+ const id=(await h.call('POST','/api/admin/users',{token,body})).data.user.id;
+ await h.call('POST','/api/auth/login',{body});
+ await h.DB.prepare("INSERT INTO telegram_links(chat_id,account_id,linked_at) VALUES('123',?,?)").bind(id,new Date().toISOString()).run();
+ const patch=disabled=>h.call('PATCH','/api/admin/users/'+id,{token,body:{disabled}});
+ const count=table=>h.DB.prepare('SELECT count(*) n FROM '+table+' WHERE account_id=?').bind(id).first('n');
+ for(const val of [null,'','no','0',2,{},[]])assert.equal((await patch(val)).status,400);
+ for(const val of [false,'false',0,undefined])assert.equal((await patch(val)).data.user.disabled,false);
+ assert.equal(await count('sessions'),1);
+ assert.equal(await count('telegram_links'),1);
+ for(const val of ['true',true,1]){
+  assert.equal((await patch(val)).data.user.disabled,true);
+  assert.equal(await count('sessions'),0);
+  assert.equal(await count('telegram_links'),0);
+  assert.equal((await patch('false')).data.user.disabled,false);
+ }
+});
+
+test('MAX_TOKENS stops model and provider fallback, no partial output',async t=>{
+ const h=createHarness({GEMINI_API_KEY:'test',GROQ_API_KEY:'test'}),{token}=await h.bootstrapAndLogin();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ let calls=0;
+ globalThis.fetch=async()=>{calls++;return Response.json({candidates:[{finishReason:'MAX_TOKENS',content:{parts:[{text:'partial'}]}}]});};
+ const res=await h.call('POST','/api/ai/chat',{token,body:{provider:'gemini',userText:'Test'}});
+ assert.equal(calls,1);assert.equal(res.status,422);assert.equal(res.data.code,'MAX_TOKENS');
+ assert.match(res.data.error,/giới hạn token/);assert.doesNotMatch(res.text,/partial/);
+ assert.equal(await h.DB.prepare("SELECT count(*) n FROM sync_log WHERE action='ai_chat'").first('n'),0);
+});
+
+test('Deleted scan queue cannot block open-period voucher with a retained, unrelated lock',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const {key}=(await h.call('POST','/api/files/upload',{token,body:{name:'a.txt',contentType:'text/plain',base64:btoa('sample')}})).data;
+ const items=[{store:'app_state',id:'accounting_state_ws_A',data:{state:{lockedPeriods:['2026-12'],vouchers:[{id:'V',docDate:'2026-11-08',r2_key:key}]}}},
+ {store:'app_state',id:'smart_scan_queue_v1',deleted:true,data:{queue:[{profileId:'A',docDate:'2026-12-01',originalR2:{key}}]}}];
+ assert.equal((await h.call('POST','/api/sync/push',{token,body:{items}})).data.upserted,2);
+ assert.equal((await h.call('DELETE','/api/files/'+encodeURIComponent(key),{token})).status,200);
+});
+
+test('Telegram separates CSV notice, device summary, synced ledger, failed delivery',async t=>{
+ const h=createHarness({TELEGRAM_BOT_TOKEN:'test'}),{token,user}=await h.bootstrapAndLogin();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ const sent=[];
+ globalThis.fetch=async(_,opt)=>{sent.push(JSON.parse(opt.body));return Response.json({ok:true})};
+ const report=text=>h.call('POST','/api/telegram',{token,body:{text}});
+ assert.equal((await report('')).status,400);
+ assert.equal((await report('Sổ')).status,409);
+ await h.DB.prepare("INSERT INTO telegram_links(chat_id,account_id,telegram_user_id,linked_at) VALUES('123',?,'123',?)").bind(user.id,new Date().toISOString()).run();
+ assert.equal((await report('Sổ')).data.sent,1);
+ assert.equal(sent.pop().text,'Sổ');
+ const overview=update_id=>h.call('POST','/telegram/webhook',{headers:{'X-Telegram-Bot-Api-Secret-Token':'tg-secret-123'},body:{update_id,message:{chat:{id:123,type:'private'},from:{id:123},text:'/tongquan'}}});
+ await overview(11);
+ assert.match(sent.pop().text,/Chưa có sổ kế toán/);
+ const data={activeWorkspaceId:'default',states:{default:{periodLabel:'2026-12',periodStart:'2026-12-01',periodEnd:'2026-12-31',
+ journalEntries:[{date:'2026-12-02',lines:[{account:'111',debit:3000000},{account:'511',credit:3000000}]},
+ {date:'2026-12-31',lines:[{account:'511',debit:3000000},{account:'911',credit:3000000}]},
+ {date:'2026-11-10',lines:[{account:'511',credit:1}]},{status:'draft',date:'2026-12-10',lines:[{account:'511',credit:2}]}]}}};
+ await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_v1',data}]}});
+ await overview(12);
+ const msg=sent.pop().text;
+ assert.match(msg,/Bút toán đã ghi: 2/);assert.match(msg,/Lợi nhuận: 3\.000\.000đ/);
+ await h.call('POST','/api/files/upload',{token,body:{name:'original.csv',base64:btoa('a,b\n1,2'),contentType:'text/csv'}});
+ const notice=sent.pop().text;
+ assert.match(notice,/Đã lưu tệp trên R2/);assert.doesNotMatch(notice,/evidence\/|original.csv/);
+ globalThis.fetch=async()=>Response.json({ok:false});
+ assert.equal((await report('Sổ')).status,502);
 });
