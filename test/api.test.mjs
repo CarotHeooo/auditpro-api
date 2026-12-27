@@ -508,3 +508,17 @@ test('Legal watch retries partial failure after 60 s, caches success 6 h and coa
  clock+=21599999;await load();assert.equal(calls,6);
  clock++;await load();assert.equal(calls,9);
 });
+
+test('Lock evidence is scoped to a full calendar month and cannot be silently replaced', async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const push=locks=>h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_ws_A',data:{state:{periodLabel:'2024-02',lockedPeriods:locks}}}]}});
+ const e={workspace:'A',start:'2024-02-01',end:'2024-02-29',items:['tb','je','voucher','bank','arap','cash','tax','backup'].map(id=>({id,status:'warn'})),reason:'Kiểm tra'};
+ const lock={period:'2024-02',evidence:e};
+ for(const change of [{workspace:'B'},{start:'2024-01-01'},{end:'2024-02-28'},{reason:' '},{items:[]},{items:[{id:'bank',status:'pass'}]},{items:[...e.items,{id:'diag',status:'fail'}]}])
+  assert.equal((await push([{...lock,evidence:{...e,...change}}])).status,400);
+ assert.equal((await push([lock,lock])).status,400);
+ assert.equal((await push([lock.period])).status,400);
+ assert.equal((await push([lock])).status,200);
+ assert.equal((await push([lock])).status,200);
+ assert.equal((await push([{...lock,evidence:{...e,reason:'changed'}}])).status,409);
+});
