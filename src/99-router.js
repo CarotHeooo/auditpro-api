@@ -310,7 +310,7 @@ export default {
           const key=JSON.stringify([it.store,String(it.id)]);
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
           const revisionAllowed=await checkLockRevision(env.DB,account,it);
-          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kỳ khóa phải có dạng YYYY-MM.'},400,request,env);
+          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
           if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
           keys.add(key);
         }
