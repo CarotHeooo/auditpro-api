@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.24 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.26 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.24';
+const VERSION = '2.4.26';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -94,7 +94,10 @@ async function verifyPassword(password, account) {
   return timingSafeEqualStr(got.hash, account.password_hash);
 }
 function safeFileName(name) {
-  return String(name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  const clean = String(name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (clean.length<=80) return clean;
+  const ext = clean.match(/\.[a-zA-Z0-9]{1,10}$/)?.[0] || '';
+  return clean.slice(0,80-ext.length)+ext;
 }
 function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -263,7 +266,7 @@ async function sha256BytesHex(bin) {
 function classifyR2Category(key, ext) {
   const k = String(key || '').toLowerCase();
   const e = String(ext || '').toLowerCase();
-  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /_accounting_[\w-]+\.json$/i.test(k)) return 'backup';
+  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
   if (['.pdf', '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'].includes(e)) return 'docs';
   return 'evidence';
 }
@@ -720,6 +723,42 @@ function helpScreen(env, chatType, account) {
     lines.push('', 'Chưa liên kết thì bot không đọc được dữ liệu nào.');
   }
   return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
+}
+
+// Only send original evidence to the account's verified private Telegram chat.
+async function sendEvidenceDocument(env, accountId, bytes, storedName, displayName) {
+  const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!token) return {sent:false,error:'Chưa cấu hình bot Telegram.'};
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(),18000);
+  try {
+    const {results} = await env.DB.prepare(
+      'SELECT chat_id,telegram_user_id FROM telegram_links WHERE account_id=? LIMIT 2'
+    ).bind(accountId).all();
+    const link = results[0];
+    if (results.length!==1 || !/^[1-9]\d*$/.test(link.chat_id) || link.chat_id!==link.telegram_user_id)
+      return {sent:false,error:'Hãy liên kết một cuộc trò chuyện Telegram riêng với tài khoản này.'};
+    const check = verifyUploadBytes(storedName,'',bytes);
+    if (!check.ok) return {sent:false,error:check.error};
+    const candidate = String(displayName || '').split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f"\u202a-\u202e\u2066-\u2069]/g,'_').trim();
+    const filename = candidate.toLowerCase().endsWith(check.ext) && candidate.length>check.ext.length
+      ? Array.from(candidate.slice(0,-check.ext.length)).slice(0,150).join('')+candidate.slice(-check.ext.length)
+      : storedName;
+    const form = new FormData();
+    form.append('chat_id',link.chat_id);
+    form.append('document',new Blob([bytes],{type:check.contentType}),filename);
+    form.append('disable_content_type_detection','true');
+    form.append('caption','📎 Chứng từ gốc · '+bytes.byteLength+' byte');
+    const resp = await fetch('https://api.telegram.org/bot'+token+'/sendDocument',
+      {method:'POST',body:form,signal:ctrl.signal});
+    const result = await resp.json();
+    const doc = result?.result?.document;
+    if (resp.ok && result.ok && doc?.file_id && (doc.file_size==null || doc.file_size===bytes.byteLength))
+      return {sent:true};
+    return {sent:false,error:resp.status===429?'Telegram đang giới hạn lượt gửi. Hãy thử lại sau.':'Telegram chưa xác nhận tệp. Kiểm tra bot và quyền gửi tài liệu.'};
+  } catch {
+    return {sent:false,error:'Chưa nhận được xác nhận của Telegram. Kiểm tra cuộc trò chuyện trước khi gửi lại.'};
+  } finally {clearTimeout(timer);}
 }
 
 async function overviewScreen(env, account) {
@@ -2075,9 +2114,39 @@ async function lockedBooks(db,id){
   }
   return books;
 }
+  const evidenceMonth=value=>{
+    const raw=String(value).trim();
+    if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
+    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
+       new Date(date).toISOString().slice(0,10)!==date)return null;
+    return date.slice(0,7);
+  };
+
+// A valid sync revision cannot change entries that remain in a locked month.
+// Sort JSON object keys so re-serializing a book does not look like an edit.
+function protectedRows(book,months) {
+  const result=[];
+  for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
+    const rows=book[group]??[];
+    if(!Array.isArray(rows))throw Error('Invalid book');
+    for(const row of rows) {
+      const dates=[row.date,row.docDate,row.postingDate,row.postDate,row.period,row.periodLabel,row.month]
+        .filter(Boolean).map(evidenceMonth);
+      if(!dates.some(m=>months.has(m)))continue;
+      result.push(group+':'+JSON.stringify(row,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)
+        ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x));
+    }
+  }
+  return result.sort();
+}
+
 // A stale sync, tombstone or partial backup must not silently remove a lock.
 async function checkLockRevision(db,account,it){
   if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
+  if(it.id!=='accounting_state_v1' && it.data?.workspaceId!==undefined &&
+     it.data.workspaceId!==it.id.slice('accounting_state_ws_'.length))return null;
   const row=await db.prepare("SELECT id,data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0").bind(account.id,String(it.id)).first();
   const next=new Map(it.deleted?[]:periodBooks({id:String(it.id),data:JSON.stringify(it.data||{})}));
   try {
@@ -2115,9 +2184,19 @@ async function checkLockRevision(db,account,it){
       if(!saved)return false;
       fresh=JSON.parse(saved.data).state;
     }
-    for(const period of lockedMonths(prev)){
-      if(!fresh)return false;
-      if(lockedMonths(fresh).has(period))continue;
+    const prior=lockedMonths(prev);
+    if(!prior.size)continue;
+    if(!fresh)return false;
+    const retained=lockedMonths(fresh);
+    const shared=new Set([...prior].filter(p=>retained.has(p)));
+    if(shared.size){
+      try {
+        const a=protectedRows(prev,shared),b=protectedRows(fresh,shared);
+        if(a.length!==b.length||a.some((line,i)=>line!==b[i]))return false;
+      }catch{return null;}
+    }
+    for(const period of prior){
+      if(retained.has(period))continue;
       const priorIds=new Set((prev.logs||[]).map(l=>l.id));
       if(['readonly','viewer','read_only'].includes(account.role)||!fresh.logs?.some(l=>
         l.id&&!priorIds.has(l.id)&&l.action==='Mở khóa kỳ kế toán'&&
@@ -2131,15 +2210,6 @@ async function protectedEvidence(db,accountId,key,sha){
   if(!books.length)return false;
   const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
     typeof v==='object'?refs(v):v===key||Boolean(sha&&v===sha));
-  const evidenceMonth=value=>{
-    const raw=String(value).trim();
-    if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
-    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
-    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
-       new Date(date).toISOString().slice(0,10)!==date)return null;
-    return date.slice(0,7);
-  };
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(evidenceMonth);
   const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1' AND deleted=0").bind(accountId).first();
@@ -2549,7 +2619,7 @@ export default {
             return jsonResp({code:'RECORD_TOO_LARGE',error:'Bản ghi '+String(it.id).slice(0,80)+' quá lớn cho D1. Chưa ghi gói này.'},413,request,env);
           const revisionAllowed=await checkLockRevision(env.DB,account,it);
           if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
-          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
+          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Kỳ đã khóa. Không thể thay đổi chứng từ, bút toán hoặc biên bản khi chưa mở khóa có lý do.'},409,request,env);
           keys.add(key);
         }
         // A D1 batch commits its clock and records together. Concurrent batches get distinct cursors.
@@ -2665,6 +2735,24 @@ export default {
         });
         return jsonResp({ ok: true, files, has_more:!!listed.truncated, next_cursor:listed.truncated?listed.cursor:null }, 200, request, env);
       }
+      if (request.method === 'POST' && path === '/api/files/telegram') {
+        const body = await readJson(request,4096);
+        const key = String(body?.key || '');
+        const missing = ()=>jsonResp({error:'Không tìm thấy chứng từ của tài khoản này.'},404,request,env);
+        if (!key.startsWith('evidence/'+account.id+'/')) return missing();
+        const row = await env.DB.prepare(
+          'SELECT name,sha256,size_bytes FROM cloud_files WHERE account_id=? AND key=? AND category<>? AND ref_count>0'
+        ).bind(account.id,key,'backup').first();
+        if (!row || classifyR2Category(key,'')==='backup' || row.size_bytes>MAX_UPLOAD_BYTES) return missing();
+        const obj = await env.FILES.get(key);
+        if (!obj || obj.size>MAX_UPLOAD_BYTES) return missing();
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        if (bytes.length!==row.size_bytes || await sha256BytesHex(bytes)!==row.sha256 ||
+            (body.sha256 && body.sha256!==row.sha256))
+          return jsonResp({error:'Tệp không khớp bản gốc. Đã dừng gửi.'},409,request,env);
+        const result = await sendEvidenceDocument(env,account.id,bytes,row.name,body.name);
+        return jsonResp({...result,ok:result.sent},result.sent?200:502,request,env);
+      }
       if (request.method === 'POST' && path === '/api/files/upload') {
         const body = await readJson(request, MAX_BODY_BYTES);
         if (body && body.__bodyTooLarge) return jsonResp({ error: 'File upload vượt giới hạn kích thước.' }, 413, request, env);
@@ -2739,11 +2827,10 @@ export default {
             await writeLog(env, account.id, 'storage_warn85', `${usage.r2.pct}%`);
             await notifyAccount(ctx, env, account.id, `⚠️ <b>Cảnh báo bộ nhớ Cloud</b>\nTài khoản: @${esc(account.username)}\nR2 đã dùng <b>${usage.r2.pct}%</b> (giới hạn khóa ở 95% để giữ $0).`);
           }
-        } else {
-          await notifyAccount(ctx, env, account.id,
-            `📎 <b>Đã lưu tệp trên R2</b>\nTài khoản: @${esc(account.username)}\n${esc(check.ext.slice(1).toUpperCase())} · ${bin.length} byte\nTải tệp không tự ghi sổ. Để gửi số liệu trên máy, chọn “Gửi báo cáo Telegram” trong ứng dụng.`);
         }
-        return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
+        const telegram = cat==='backup' ? undefined :
+          await sendEvidenceDocument(env,account.id,bin,name,payload.originalName || payload.name);
+        return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, telegram, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
       if (request.method === 'DELETE' && path.startsWith('/api/files/')) {
         const key = safeDecodePathParam(path.slice('/api/files/'.length));
