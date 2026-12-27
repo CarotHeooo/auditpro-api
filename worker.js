@@ -2040,7 +2040,31 @@ async function checkLockRevision(db,account,it){
   if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
   const row=await db.prepare("SELECT id,data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0").bind(account.id,String(it.id)).first();
   const next=new Map(it.deleted?[]:periodBooks({id:String(it.id),data:JSON.stringify(it.data||{})}));
-  try { for(const state of next.values())lockedMonths(state); } catch { return null; }
+  try {
+    const previous=new Map(row?periodBooks(row):[]);
+    for(const [ws,state] of next){
+      const locks=state.lockedPeriods??[];
+      if(!Array.isArray(locks)||lockedMonths(state).size!==locks.length)return null;
+      const old=new Map((previous.get(ws)?.lockedPeriods??[]).map(x=>[typeof x==='string'?x:x.period,x]));
+      for(const lock of locks){
+        const period=typeof lock==='string'?lock:lock.period;
+        const before=old.get(period),e=lock.evidence;
+        // Preserve legacy locks already stored, including their original evidence.
+        if(before){
+          if(JSON.stringify(before.evidence)!==JSON.stringify(e))return false;
+          continue;
+        }
+        if(e===undefined&&!state.periodLabel&&!lock.lockedAt)continue;
+        const [year,month]=period.split('-').map(Number);
+        const end=new Date(Date.UTC(year,month,0)).toISOString().slice(0,10);
+        if(!e||e.start!==period+'-01'||e.end!==end||e.workspace!==ws||
+           !Array.isArray(e.items)||!e.items.length||
+           ['tb','je','voucher','bank','arap','cash','tax','backup'].some(id=>!e.items.some(x=>x?.id===id))||
+           e.items.some(x=>!x?.id||!['pass','warn'].includes(x.status))||
+           (e.items.some(x=>x.status==='warn')&&!(typeof e.reason==='string'&&e.reason.trim())))return null;
+      }
+    }
+  } catch { return null; }
   if(!row)return true;
   for(const [ws,prev] of periodBooks(row)){
     const fresh=next.get(ws);
@@ -2459,7 +2483,7 @@ export default {
           const key=JSON.stringify([it.store,String(it.id)]);
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
           const revisionAllowed=await checkLockRevision(env.DB,account,it);
-          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kỳ khóa phải có dạng YYYY-MM.'},400,request,env);
+          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
           if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
           keys.add(key);
         }
