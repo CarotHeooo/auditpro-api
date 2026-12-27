@@ -440,3 +440,23 @@ test('17 concurrent AI requests reserve exactly 15 minute slots',async t=>{
  assert.equal(results.filter(r=>r.status===200).length,15);
  assert.equal(results.filter(r=>r.status===429&&r.data.retry_after>0&&r.data.retry_after<=61).length,2);
 });
+test('Official metadata only, session required, reject unrelated content and cache calls',async t=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ const seen=[];
+ globalThis.fetch=async(url,opts)=>{
+  seen.push([url,opts.headers]);
+  const code=url.includes('214310')?'174/2025/NĐ-CP':'không khớp';
+  return new Response('<title>'+code+'</title><div>Ngày có hiệu lực</div>01-07-2025',{headers:{'Content-Type':'text/html'}});
+ };
+ assert.equal((await h.call('GET','/api/legal/watch')).status,401);
+ const results=await Promise.all(Array.from({length:12},()=>h.call('GET','/api/legal/watch',{token})));
+ assert.equal(seen.length,3);
+ for(const [url,headers] of seen){assert.match(url,/^https:\/\/(vanban|congbao)\.chinhphu\.vn\//);assert.equal(headers,undefined);}
+ for(const r of results){
+   assert.equal(r.status,200);
+   assert.deepEqual(r.data.rows.map(x=>x.read),[true,false,false]);
+   assert.equal(r.data.rows[0].effective,'01/07/2025');
+   assert.ok(r.data.rows[0].fingerprint);
+ }
+});
