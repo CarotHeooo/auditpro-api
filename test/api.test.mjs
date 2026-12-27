@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.28', async () => {
+test('health trả phiên bản 2.4.29', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.28');
+  assert.equal(r.data.version, '2.4.29');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -604,7 +604,7 @@ test('Anthropic and OpenAI-compatible chat return a consistent response',async t
 import {readFileSync} from 'node:fs';
 // Load private helpers in an isolated test module without changing Worker exports.
 const internals=readFileSync(new URL('../worker.js',import.meta.url),'utf8')+
-  '\nexport {accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
+  '\nexport {accountingTaxScreen,accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
 const loadWorker=tag=>import('data:text/javascript;base64,'+Buffer.from(internals).toString('base64')+'#'+tag);
 const helpers=await loadWorker('test');
 
@@ -900,7 +900,7 @@ async function snapshot40(journalEntries=[],vouchers=[]){
  const book={periodStart:'2026-12-01',periodEnd:'2026-12-31',journalEntries,vouchers};
  const data={activeWorkspaceId:'default',states:{default:book}};
  assert.equal((await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_v1',data}]}})).data.upserted,1);
- return {summary:(await helpers.accountingSummaryScreen(h.env,user)).text,check:(await helpers.accountingCheckScreen(h.env,user)).text,s:await helpers.loadAccountingSnapshot(h.env,user)};
+ return {tax:(await helpers.accountingTaxScreen(h.env,user)).text,summary:(await helpers.accountingSummaryScreen(h.env,user)).text,check:(await helpers.accountingCheckScreen(h.env,user)).text,s:await helpers.loadAccountingSnapshot(h.env,user)};
 }
 const txn40=(debit,credit)=>({date:'2026-12-05',lines:[{account:'1121',debit},{account:'511',credit}]});
 test('27 Telegram không xác nhận sổ trống cân',async()=>assert.doesNotMatch((await snapshot40()).check,/✅ Cân/));
@@ -909,3 +909,8 @@ test('29 Telegram phải báo nếu hai bút toán lệch bù trừ',async()=>as
 test('30 Telegram nêu hóa đơn chờ chứng minh thanh toán',async()=>assert.match((await snapshot40([],[{docDate:'2026-12-05',amount:11000000,vatRate:10,type:'Hóa đơn đầu vào'}])).summary,/chờ xác nhận/i));
 test('31 Telegram cảnh báo chứng từ sai ngày dù không có bản hợp lệ',async()=>assert.match((await snapshot40([],[{docDate:'2026-02-30',amount:100}])).summary,/sai ngày|không hợp lệ/i));
 test('32 Telegram loại bút toán không có dòng hợp lệ',async()=>assert.equal((await snapshot40([{date:'2026-12-05',lines:[]}])).s.entryCount,0));
+const input41={type:'Hóa đơn đầu vào',amount:11000000,vatRate:10,paymentMethod:'CK',docDate:'2026-12-12'};
+test('41.29 Telegram loại VAT vượt tổng tiền',async()=>assert.equal((await snapshot40([],[{...input41,vatAmount:12000000}])).s.vatIn,0));
+test('41.30 Màn thuế phải nêu số hóa đơn bị loại do dữ liệu lỗi',async()=>assert.match((await snapshot40([],[{...input41,amount:-10}])).tax,/không hợp lệ/i));
+test('41.31 Không tính doanh thu từ giá trị boolean',async()=>assert.equal((await snapshot40([txn40(true,true)])).s.entryCount,0));
+test('41.32 Báo cáo nêu rõ chênh lệch dưới một đồng',async()=>assert.match((await snapshot40([txn40(100,99.99)])).check,/99,99/));
