@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.26', async () => {
+test('health trả phiên bản 2.4.27', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.26');
+  assert.equal(r.data.version, '2.4.27');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -877,4 +877,20 @@ test('Locked months preserve existing journal lines, vouchers and period totals 
  assert.deepEqual(read.data.items[0].data,item.data);
  item.data.state.vouchers.push({id:'v3',docDate:'2027-01-01',amount:3});
  assert.equal((await push(item)).data.upserted,1);
+});
+
+for(const [label,rows,expected] of [
+ ['Tiền mặt kỳ trước',[{docDate:'2026-11-01',paymentMethod:'TM'}],{vatCredit:0}],
+ ['Thuế suất chưa hỗ trợ',[{vatRate:12}],{vatIn:0}],
+ ['Trả lại hàng mua',[{},{type:'Hàng mua trả lại'}],{vatIn:0}],
+ ['Giá chưa VAT',[{amount:4800000,vatIncluded:false,paymentMethod:'1111'}],{vatAtRisk:480000}],
+ ['Ngày không tồn tại',[{docDate:'2026-12-32'}],{invalidVoucherCount:1,voucherCount:0}],
+ ['Trùng số HĐ khác mã nội bộ',[{code:'A'},{code:'B'}],{vatIn:1000000,dupCount:1}]
+])test('Telegram VAT '+label,async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const book={periodStart:'2026-12-01',periodEnd:'2026-12-31',vouchers:rows.map((props,i)=>({id:String(i),docNo:'001',paymentMethod:'1121',party:'ABC',type:'Hóa đơn đầu vào',amount:11000000,vatRate:10,docDate:'2026-12-05',...props}))};
+ const data={activeWorkspaceId:'default',states:{default:book}};
+ assert.equal((await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_v1',data}]}})).data.upserted,1);
+ const s=await helpers.loadAccountingSnapshot(h.env,user);
+ for(const [k,v] of Object.entries(expected))assert.equal(s[k],v,k);
 });
