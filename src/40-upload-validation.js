@@ -12,7 +12,7 @@ const ALLOWED_EXT_MIMES = {
   '.gif': new Set(['image/gif']),
   '.xlsx': new Set(['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']),
   '.xls': new Set(['application/vnd.ms-excel']),
-  '.csv': new Set(['text/csv', 'application/csv', 'text/plain']),
+  '.csv': new Set(['text/csv', 'application/csv', 'text/plain', 'application/vnd.ms-excel']),
   '.xml': new Set(['application/xml', 'text/xml', 'text/plain']),
   '.docx': new Set(['application/vnd.openxmlformats-officedocument.wordprocessingml.document']),
   '.doc': new Set(['application/msword']),
@@ -40,6 +40,7 @@ function verifyUploadBytes(name, contentType, bin) {
   } else if (!validMimes || !validMimes.has(ct)) {
     return { ok: false, error: `MIME type "${ct}" không khớp với đuôi file ${ext}.` };
   }
+  if(ext==='.csv'&&ct==='application/vnd.ms-excel')ct='text/csv';
   if (!bin || bin.length === 0) return { ok: false, error: 'File rỗng.' };
   if (bin.length > MAX_UPLOAD_BYTES) return { ok: false, error: 'File vượt giới hạn 10 MB.' };
   const head = Array.from(bin.slice(0, 12));

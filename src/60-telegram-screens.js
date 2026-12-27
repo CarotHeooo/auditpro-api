@@ -124,7 +124,7 @@ async function backupsScreen(env, account, prefix) {
 }
 async function logsScreen(env, account) {
   const res = await env.DB.prepare(
-    'SELECT action, detail, created_at FROM sync_log WHERE account_id = ? ORDER BY created_at DESC LIMIT 10'
+     "SELECT action, detail, created_at FROM sync_log WHERE account_id = ? AND COALESCE(detail,'') NOT GLOB 'reserved:rl_*' ORDER BY created_at DESC LIMIT 10"
   ).bind(account.id).all();
   const rows = res.results || [];
   return {
@@ -263,9 +263,8 @@ async function handleTelegramFile(env, account, msg, chatId) {
   const buf = await dl.arrayBuffer();
   const caption = String(msg.caption || '').trim().slice(0, 500);
   const rawName = (doc && doc.file_name) || caption || 'bang-chung-telegram.jpg';
-  let safeName = safeFileName(rawName);
-  if (photo && !/\.[a-z0-9]+$/i.test(safeName)) safeName += '.jpg';
-  const contentType = (doc && doc.mime_type) || 'image/jpeg';
+  const safeName = photo ? safeFileName(rawName).replace(/\.jpe?g$/i,'').slice(0,76)+'.jpg' : safeFileName(rawName);
+  const contentType = photo ? 'image/jpeg' : (doc?.mime_type || '');
   const tgCheck = verifyUploadBytes(safeName, contentType, new Uint8Array(buf));
   if (!tgCheck.ok) {
     await sendTelegramTo(env, chatId, '❌ File bị từ chối: ' + esc(tgCheck.error));

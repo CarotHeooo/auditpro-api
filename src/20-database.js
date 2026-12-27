@@ -9,6 +9,9 @@ async function tableColumns(env, table) {
 async function ensureSchema(env) {
   if (env && env.DB && _schemaReadyDbs.has(env.DB)) return;
       await env.DB.batch([
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS sync_clock(account_id TEXT PRIMARY KEY, stamp TEXT NOT NULL)'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS telegram_updates (id TEXT PRIMARY KEY, received TEXT NOT NULL)'),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS telegram_updates_time ON telegram_updates(received)'),
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',
           role TEXT NOT NULL DEFAULT 'user', password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
@@ -89,6 +92,7 @@ async function ensureSchema(env) {
       ]);
 
       await env.DB.batch([
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_cursor ON records(account_id, updated_at, store, id)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_store_updated ON records(account_id, store, updated_at)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_records_account_audit ON records(account_id, audit_id, deleted)'),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_backups_account_created ON backups(account_id, created_at)'),
@@ -104,6 +108,7 @@ async function pruneOldOperationalLogs(env) {
     const loginCutoff = new Date(Date.now() - 7 * 86400000).toISOString();
     const logCutoff = new Date(Date.now() - 30 * 86400000).toISOString();
     await env.DB.batch([
+      env.DB.prepare('DELETE FROM telegram_updates WHERE received < ?').bind(loginCutoff),
       env.DB.prepare('DELETE FROM login_attempts WHERE attempted_at < ?').bind(loginCutoff),
       env.DB.prepare('DELETE FROM sync_log WHERE created_at < ?').bind(logCutoff),
     ]);
@@ -190,13 +195,13 @@ async function computeStorageUsage(env, accountId) {
   let bakCount = 0;
   let approxD1Bytes = 0;
   try {
-    const rc = await env.DB.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(payload)), 0) AS b FROM records WHERE account_id = ?').bind(accountId).first();
+    const rc = await env.DB.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) AS b FROM records WHERE account_id = ?').bind(accountId).first();
     recCount = Number(rc && rc.c) || 0;
     approxD1Bytes += Number(rc && rc.b) || 0;
     const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(accountId).first();
     bakCount = Number(bc && bc.c) || 0;
     approxD1Bytes += bakCount * 512;
-  } catch (_) {}
+  } catch (err) { console.error('D1 usage unavailable'); throw err; }
   const d1Pct = Math.round((approxD1Bytes / D1_QUOTA_BYTES) * 1000) / 10;
 
   return {

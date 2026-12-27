@@ -54,7 +54,14 @@ async function checkLockRevision(db,account,it){
   } catch { return null; }
   if(!row)return true;
   for(const [ws,prev] of periodBooks(row)){
-    const fresh=next.get(ws);
+    let fresh=next.get(ws);
+    // Compact manifests may replace a legacy aggregate only after the dedicated book exists.
+    if(!fresh&&it.id==='accounting_state_v1'&&it.data?.dedicated===true&&!it.deleted){
+      const saved=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0")
+        .bind(account.id,'accounting_state_ws_'+ws).first();
+      if(!saved)return false;
+      fresh=JSON.parse(saved.data).state;
+    }
     for(const period of lockedMonths(prev)){
       if(!fresh)return false;
       if(lockedMonths(fresh).has(period))continue;
@@ -71,8 +78,17 @@ async function protectedEvidence(db,accountId,key,sha){
   if(!books.length)return false;
   const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
     typeof v==='object'?refs(v):v===key||Boolean(sha&&v===sha));
+  const evidenceMonth=value=>{
+    const raw=String(value).trim();
+    if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
+    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
+       new Date(date).toISOString().slice(0,10)!==date)return null;
+    return date.slice(0,7);
+  };
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
-    x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(d=>String(d).slice(0,7)).filter(d=>/^\d{4}-(0[1-9]|1[0-2])$/.test(d));
+    x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(evidenceMonth);
   const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
   const scans=[];
   if(raw){
@@ -99,7 +115,7 @@ async function protectedEvidence(db,accountId,key,sha){
     for(const row of [...matches,...vouchers,...journals]){
       identified=true;
       const periods=dates(row);
-      if(!periods.length||periods.some(m=>months.has(m)))return true;
+      if(!periods.length||periods.some(m=>!m||months.has(m)))return true;
     }
     if(refs(state)&&!vouchers.length&&!journals.length)return true;
   }

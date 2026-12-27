@@ -44,6 +44,12 @@ export default {
         return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
       }
 
+      const readOnly=['readonly','viewer','read_only'].includes(String(account.role).trim().toLowerCase());
+      if(readOnly && !['GET','HEAD','OPTIONS'].includes(request.method) &&
+          (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/files/'))){
+        return jsonResp({code:'READ_ONLY',error:'Tài khoản chỉ được xem dữ liệu.'},403,request,env);
+      }
+
       if (request.method === 'GET' && path === '/api/auth/me') {
         const links = await env.DB.prepare('SELECT COUNT(*) AS c FROM telegram_links WHERE account_id = ?')
           .bind(account.id).first();
@@ -99,6 +105,7 @@ export default {
                must_change_password = 0, updated_at = ? WHERE id = ?`
           ).bind(pw.hash, pw.salt, pw.iterations, now, account.id),
           env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(account.id),
+          env.DB.prepare('DELETE FROM link_codes WHERE account_id = ?').bind(account.id),
         ]);
         const session = await createSession(env, account.id);
         full.must_change_password = 0;
@@ -309,54 +316,54 @@ export default {
           }
           const key=JSON.stringify([it.store,String(it.id)]);
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
+          if(new TextEncoder().encode(JSON.stringify(it.data||{})).length>1950000)
+            return jsonResp({code:'RECORD_TOO_LARGE',error:'Bản ghi '+String(it.id).slice(0,80)+' quá lớn cho D1. Chưa ghi gói này.'},413,request,env);
           const revisionAllowed=await checkLockRevision(env.DB,account,it);
           if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
           if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
           keys.add(key);
         }
-        // Never issue the same revision twice, including two writes in one millisecond.
-        const tick=Date.now();
-        const now=new Date(Math.max(tick,...items.map(it=>{
-          const base=Date.parse(it.base_updated_at);
-          return base>=tick&&base<=tick+1000?base+1:tick;
-        }))).toISOString();
-        const stmts = []; const conflicts = [];
+        // A D1 batch commits its clock and records together. Concurrent batches get distinct cursors.
+        const clock=env.DB.prepare(`INSERT INTO sync_clock(account_id,stamp)
+          VALUES(?,max(?,coalesce((SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(updated_at),'+0.001 seconds')
+            FROM records WHERE account_id=?),'')))
+          ON CONFLICT(account_id) DO UPDATE SET stamp=max(excluded.stamp,
+            strftime('%Y-%m-%dT%H:%M:%fZ',sync_clock.stamp,'+0.001 seconds')) RETURNING stamp`)
+          .bind(account.id,nowISO(),account.id);
+        const stmts = [], conflicts = [];
         for (const it of items) {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
           // Server là nguồn sự thật về thời gian cập nhật (không tin tuyệt đối updated_at từ client)
-          const serverUpdatedAt = now;
+
           const rawBase = it.base_updated_at ? String(it.base_updated_at) : '';
           const parsedBase = rawBase ? Date.parse(rawBase) : NaN;
           const baseUpdatedAt = (rawBase && Number.isFinite(parsedBase) && parsedBase <= Date.now() + 5 * 60000) ? new Date(parsedBase).toISOString() : '';
           const deleted = it.deleted ? 1 : 0;
           const auditId = String(rec.audit_id || rec.auditId || '');
-          const upRes = await env.DB.prepare(
+          stmts.push(env.DB.prepare(
             `INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 VALUES (?, ?, ?, ?, ?, (SELECT stamp FROM sync_clock WHERE account_id=?), ?)
                  ON CONFLICT(account_id, store, id) DO UPDATE SET
                    audit_id = excluded.audit_id, data = excluded.data,
                    updated_at = excluded.updated_at, deleted = excluded.deleted
                  WHERE ? <> '' AND records.updated_at = ?`
           ).bind(
-            account.id, it.store, String(it.id), auditId, JSON.stringify(rec), serverUpdatedAt, deleted, baseUpdatedAt, baseUpdatedAt
-          ).run();
-          const changed = Number((upRes && upRes.meta && upRes.meta.changes) || 0);
-          if (changed > 0) {
-            stmts.push(1);
-          } else {
-            const cur = await env.DB.prepare(
-              'SELECT updated_at FROM records WHERE account_id = ? AND store = ? AND id = ?'
-            ).bind(account.id, it.store, String(it.id)).first();
-            conflicts.push({
-              store: it.store,
-              id: String(it.id),
-              server_updated_at: cur ? cur.updated_at : '',
-              reason: baseUpdatedAt ? 'stale_base_updated_at' : 'missing_base_updated_at'
-            });
-          }
+            account.id, it.store, String(it.id), auditId, JSON.stringify(rec), account.id, deleted, baseUpdatedAt, baseUpdatedAt
+          ));
         }
-        await writeLog(env, account.id, 'sync_push', `${stmts.length} bản ghi${conflicts.length ? `, ${conflicts.length} xung đột` : ''}`);
-        return jsonResp({ ok: true, upserted: stmts.length, conflicts, server_time: now }, 200, request, env);
+        const [revision,...results]=await env.DB.batch([clock,...stmts]);
+        const now=revision.results[0].stamp;
+        for(const [i,r] of results.entries()){
+          if(r.meta.changes)continue;
+          const it=items[i];
+          const cur=await env.DB.prepare('SELECT updated_at FROM records WHERE account_id=? AND store=? AND id=?')
+            .bind(account.id,it.store,String(it.id)).first();
+          conflicts.push({store:it.store,id:String(it.id),server_updated_at:cur?.updated_at||'',
+            reason:it.base_updated_at?'stale_base_updated_at':'missing_base_updated_at'});
+        }
+        const upserted=items.length-conflicts.length;
+        await writeLog(env,account.id,'sync_push',upserted+' bản ghi, '+conflicts.length+' xung đột');
+        return jsonResp({ok:true,upserted,conflicts,server_time:now},200,request,env);
       }
       if (request.method === 'GET' && path === '/api/sync/pull') {
         const serverTime = nowISO();
@@ -391,7 +398,7 @@ export default {
           updated_at: r.updated_at, deleted: Boolean(r.deleted),
         }));
         const lastIt = items.length ? items[items.length - 1] : null;
-        const nextSince = lastIt ? (hasMore ? `${lastIt.updated_at}|${lastIt.store}|${lastIt.id}` : lastIt.updated_at) : since;
+        const nextSince = lastIt ? `${lastIt.updated_at}|${lastIt.store}|${lastIt.id}` : sinceRaw;
         return jsonResp({ ok: true, count: items.length, has_more: hasMore, next_since: nextSince, server_time: serverTime, items }, 200, request, env);
       }
 
@@ -406,7 +413,7 @@ export default {
 
       // --- Files R2 theo tai khoan (v2.4.21: SHA-256 dedup + 70/85/95% guard + ref_count delete) ---
       if (request.method === 'GET' && path === '/api/files') {
-        const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200 });
+        const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200, cursor:url.searchParams.get('cursor')||undefined });
         const metaRows = new Map();
         try {
           const mr = await env.DB.prepare('SELECT key, sha256, category, ref_count FROM cloud_files WHERE account_id = ?').bind(account.id).all();
@@ -423,7 +430,7 @@ export default {
             uploaded: o.uploaded ? (typeof o.uploaded === 'string' ? o.uploaded : new Date(o.uploaded).toISOString()) : null
           };
         });
-        return jsonResp({ ok: true, files }, 200, request, env);
+        return jsonResp({ ok: true, files, has_more:!!listed.truncated, next_cursor:listed.truncated?listed.cursor:null }, 200, request, env);
       }
       if (request.method === 'POST' && path === '/api/files/upload') {
         const body = await readJson(request, MAX_BODY_BYTES);
@@ -446,22 +453,25 @@ export default {
         const nowIso = new Date().toISOString();
         const cat = classifyR2Category(`evidence/${account.id}/${name}`, check.ext);
         // SHA-256 deduplication: reuse existing object if identical content already stored
-        const existing = await env.DB.prepare(
+        const findFile = () => env.DB.prepare(
           'SELECT key, size_bytes, ref_count FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
         ).bind(account.id, sha256).first();
-        if (existing && existing.key) {
+        const linkExisting = async existing => {
+          if(!existing?.ref_count)return jsonResp({error:'Tệp đang thay đổi, thử lại.'},409,request,env);
           const headObj = (typeof env.FILES.head === 'function') ? await env.FILES.head(existing.key) : await env.FILES.get(existing.key);
           if (headObj) {
-            const nextRefs = (Number(existing.ref_count) || 1) + 1;
-            await env.DB.prepare(
-              'UPDATE cloud_files SET ref_count = ?, updated_at = ? WHERE key = ? AND account_id = ?'
-            ).bind(nextRefs, nowIso, existing.key, account.id).run();
+            const linked=await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count+1,updated_at=? WHERE key=? AND account_id=? AND ref_count>0 RETURNING ref_count')
+              .bind(nowIso,existing.key,account.id).first();
+            if(!linked)return jsonResp({error:'Tệp đang thay đổi, thử lại.'},409,request,env);
+            const nextRefs=linked.ref_count;
             const usage = await computeStorageUsage(env, account.id);
             await writeLog(env, account.id, 'file_dedup', `${existing.key} (ref=${nextRefs}, sha=${sha256.slice(0, 12)})`);
             return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: cat, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
           }
-          await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(existing.key, account.id).run();
-        }
+          return jsonResp({error:'Thiếu tệp gốc trên R2. Hãy kiểm tra trước khi tạo liên kết mới.'},409,request,env);
+        };
+        const existing=await findFile();
+        if(existing)return linkExisting(existing);
         // Hard stop at 95% of 10 GB R2 free tier to guarantee $0
         const beforeUsage = await computeStorageUsage(env, account.id);
         const cap95 = Math.floor(R2_QUOTA_BYTES * R2_HARD_STOP_PCT / 100);
@@ -475,10 +485,16 @@ export default {
         const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
-        await env.DB.prepare(
+        const inserted=await env.DB.prepare(
           `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-        ).bind(key, account.id, name, check.contentType, cat, sha256, bin.length, nowIso, nowIso).run();
+           SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM cloud_files WHERE account_id=? AND sha256=?)`
+        ).bind(key, account.id, name, check.contentType, cat, sha256, bin.length, nowIso, nowIso,account.id,sha256).run();
+        if(!inserted.meta.changes){
+          // Another request committed this content while our private object was uploading.
+          await env.FILES.delete(key);
+          return linkExisting(await findFile());
+        }
         const usage = await computeStorageUsage(env, account.id);
         await writeLog(env, account.id, 'file_upload', `${key} (${bin.length} bytes, sha=${sha256.slice(0, 12)})`);
         if (usage.r2.pct >= R2_WARN_85_PCT) {
@@ -505,7 +521,7 @@ export default {
         if (url.searchParams.get('periodLocked') === '1') {
           return jsonResp({ error: 'Không được phép xoá chứng từ thuộc kỳ kế toán đã khóa.' }, 409, request, env);
         }
-        const force = url.searchParams.get('force') === '1';
+
         const reason = String(url.searchParams.get('reason') || '').trim().slice(0, 180);
         const meta = await env.DB.prepare(
           'SELECT sha256, size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
@@ -513,18 +529,26 @@ export default {
         if(await protectedEvidence(env.DB,account.id,key,meta?.sha256)){
           return jsonResp({code:'PERIOD_LOCKED',error:'Tệp thuộc kỳ đã khóa hoặc chưa xác định được kỳ khi đang có sổ khóa. Kiểm tra liên kết chứng từ.'},409,request,env);
         }
-        if (meta && (Number(meta.ref_count) || 1) > 1 && !force) {
-          const remaining = Number(meta.ref_count) - 1;
-          await env.DB.prepare(
-            'UPDATE cloud_files SET ref_count = ?, updated_at = ? WHERE key = ? AND account_id = ?'
-          ).bind(remaining, new Date().toISOString(), key, account.id).run();
+        const changed=meta?await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count-1,updated_at=? WHERE key=? AND account_id=? AND ref_count>1 RETURNING ref_count')
+          .bind(nowISO(),key,account.id).first():null;
+        if(changed){
+          const remaining=changed.ref_count;
           const usage = await computeStorageUsage(env, account.id);
           await writeLog(env, account.id, 'file_unlink', `${key} (remaining=${remaining})${reason ? ' | ' + reason : ''}`);
           return jsonResp({ ok: true, deleted: key, object_removed: false, freed_bytes: 0, remaining_refs: remaining, usage }, 200, request, env);
         }
         const freedBytes = meta ? (Number(meta.size_bytes) || 0) : 0;
-        await env.FILES.delete(key);
-        await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(key, account.id).run();
+        if(meta){
+          const reserved=await env.DB.prepare('UPDATE cloud_files SET ref_count=0 WHERE key=? AND account_id=? AND ref_count=? AND ref_count>0 RETURNING key')
+            .bind(key,account.id,1).first();
+          if(!reserved)return jsonResp({error:'Số liên kết vừa thay đổi. Kiểm tra lại tệp.'},409,request,env);
+        }
+        try{await env.FILES.delete(key);}
+        catch(err){
+          if(meta)await env.DB.prepare('UPDATE cloud_files SET ref_count=? WHERE key=? AND account_id=? AND ref_count=0').bind(1,key,account.id).run();
+          throw err;
+        }
+        await env.DB.prepare('DELETE FROM cloud_files WHERE key=? AND account_id=? AND ref_count=0').bind(key, account.id).run();
         const usage = await computeStorageUsage(env, account.id);
         await writeLog(env, account.id, 'file_delete', `${key} (freed=${freedBytes})${reason ? ' | ' + reason : ''}`);
         return jsonResp({ ok: true, deleted: key, object_removed: true, freed_bytes: freedBytes, remaining_refs: 0, usage }, 200, request, env);
@@ -624,9 +648,7 @@ export default {
             const aiOut = await callCloudAiProvider(env, {
               provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature, deadline, signal:request.signal
             });
-            const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
-            const actualModel = (aiOut && typeof aiOut === 'object' && aiOut.actualModel) ? aiOut.actualModel : c.model;
-            const innerFallback = Boolean(aiOut && typeof aiOut === 'object' && aiOut.fallbackUsed);
+            const {text,actualModel=c.model,fallbackUsed:innerFallback=false}=aiOut;
             const fallbackUsed = innerFallback || Boolean(reqProvider && c.provider !== reqProvider) || tried.length > 0;
             if (!text || !String(text).trim()) throw new Error(`AI ${c.provider} trả về nội dung rỗng.`);
             return jsonResp({
@@ -654,8 +676,8 @@ export default {
         }
         return jsonResp({
           error: hasImages
-            ? ('OCR quá tải/không đọc được ảnh lúc này: ' + ((lastErr && lastErr.message) || 'mọi nhà cung cấp vision đều không phản hồi') + '. App KHÔNG chuyển sang AI text-only vì AI đó không nhìn thấy chứng từ; hãy thử lại sau ít phút hoặc nhập tay.')
-            : ((lastErr && lastErr.message) || 'Tất cả nhà cung cấp AI trên Cloudflare đều không phản hồi.'),
+            ? 'OCR tạm thời không đọc được ảnh. Hãy thử lại hoặc nhập tay.'
+            : 'Dịch vụ AI tạm thời không phản hồi. Hãy thử lại sau.',
           code: hasImages ? 'OCR_VISION_UNAVAILABLE' : 'AI_UNAVAILABLE',
           tried
         }, 502, request, env);

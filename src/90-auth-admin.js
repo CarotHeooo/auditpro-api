@@ -42,16 +42,20 @@ async function handleLogin(request, env) {
   const password = String(body.password || '');
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const attemptKey = await sha256Hex(`${username}|${ip}`);
-  const userKey = await sha256Hex(`user|${username}`);
+  const ipKey = await sha256Hex(`ip|${ip}`);
   const since = new Date(Date.now() - 15 * 60000).toISOString();
   const fails = await env.DB.prepare(
-    'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
+    'SELECT COUNT(*) AS c, MAX(attempted_at) AS latest FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
   ).bind(attemptKey, since).first();
-  const userFails = validUsername(username) ? await env.DB.prepare(
+  const ipFails = await env.DB.prepare(
     'SELECT COUNT(*) AS c FROM login_attempts WHERE attempt_key = ? AND success = 0 AND attempted_at > ?'
-  ).bind(userKey, since).first() : null;
-  if ((fails && Number(fails.c) >= 10) || (userFails && Number(userFails.c) >= 20)) {
+  ).bind(ipKey, since).first();
+  if ((fails && Number(fails.c) >= 10) || (ipFails && Number(ipFails.c) >= 40)) {
     return jsonResp({ error: 'Đăng nhập sai quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
+  }
+  if(fails.c>=5){
+    const wait=Math.ceil((Date.parse(fails.latest)+1000*2**(fails.c-5)-Date.now())/1000);
+    if(wait>0)return jsonResp({error:'Thử lại sau '+wait+' giây.',retry_after:wait},429,request,env);
   }
   const account = validUsername(username)
     ? await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first()
@@ -65,9 +69,7 @@ async function handleLogin(request, env) {
     const logStmts = [
       env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)').bind(attemptKey, attemptAt),
     ];
-    if (validUsername(username)) {
-      logStmts.push(env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)').bind(userKey, attemptAt));
-    }
+    logStmts.push(env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 0)').bind(ipKey, attemptAt));
     await env.DB.batch(logStmts);
     return jsonResp({ error: 'Sai tên đăng nhập hoặc mật khẩu.' }, 401, request, env);
   }
@@ -75,7 +77,6 @@ async function handleLogin(request, env) {
   // Đăng nhập thành công: xóa các lần sai trước đó của tài khoản/IP này.
   await env.DB.batch([
     env.DB.prepare('DELETE FROM login_attempts WHERE attempt_key = ? AND success = 0').bind(attemptKey),
-    env.DB.prepare('DELETE FROM login_attempts WHERE attempt_key = ? AND success = 0').bind(userKey),
     env.DB.prepare('INSERT INTO login_attempts (attempt_key, attempted_at, success) VALUES (?, ?, 1)').bind(attemptKey, attemptAt),
   ]);
   const now = nowISO();
@@ -135,6 +136,7 @@ async function handleAdminUsers(request, env, account, path) {
         `UPDATE accounts SET password_hash = ?, password_salt = ?, password_iterations = ?,
            must_change_password = 1, updated_at = ? WHERE id = ?`
       ).bind(pw.hash, pw.salt, pw.iterations, now, targetId),
+      env.DB.prepare('DELETE FROM link_codes WHERE account_id = ?').bind(targetId),
       env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId),
       env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(targetId),
     ]);
@@ -169,6 +171,7 @@ async function handleAdminUsers(request, env, account, path) {
     const stmts = [env.DB.prepare('UPDATE accounts SET display_name = ?, role = ?, disabled = ?, updated_at = ? WHERE id = ?')
       .bind(displayName || target.username, role, disabled ? 1 : 0, now, targetId)];
     if (disabled) {
+      stmts.push(env.DB.prepare('DELETE FROM link_codes WHERE account_id = ?').bind(targetId));
       stmts.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(targetId));
       stmts.push(env.DB.prepare('DELETE FROM telegram_links WHERE account_id = ?').bind(targetId));
     }

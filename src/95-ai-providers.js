@@ -126,7 +126,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
       if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
-          return (data.content || []).map((c) => c.text || '').join('\n');
+    return { text: (data.content || []).map((c) => c.text || '').join('\n'), actualModel: model, fallbackUsed: false };
     }
     const map = {
       groq: { url: 'https://api.groq.com/openai/v1/chat/completions', key: String(env.GROQ_API_KEY || '').trim() },
@@ -152,7 +152,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
     if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
-          return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+    return { text: (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '', actualModel: model, fallbackUsed: false };
   } catch (err) {
     if(ctrl.signal.aborted||err?.name==='AbortError')throw timeout();
     throw err;

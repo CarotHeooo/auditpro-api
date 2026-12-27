@@ -14,7 +14,10 @@ async function loadAccountingSnapshot(env, account) {
   try { parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data; } catch (_) { return null; }
   if (!parsed || typeof parsed !== 'object' || !parsed.states || typeof parsed.states !== 'object') return null;
   const activeWsId = String(parsed.activeWorkspaceId || 'default');
-  const st = parsed.states[activeWsId] || parsed.states.default || Object.values(parsed.states)[0];
+  const dedicated=await env.DB.prepare("SELECT data,updated_at,deleted FROM records WHERE account_id=? AND store='app_state' AND id=?")
+    .bind(account.id,'accounting_state_ws_'+activeWsId).first();
+  if(dedicated?.deleted)return null;
+  const st=dedicated?JSON.parse(dedicated.data).state:parsed.states[activeWsId];
   if (!st || typeof st !== 'object') return null;
   const wsMeta = Array.isArray(parsed.workspaces) ? parsed.workspaces.find((w) => w && w.id === activeWsId) : null;
   const wsName = (wsMeta && wsMeta.name) ? String(wsMeta.name) : (activeWsId === 'default' ? 'Hồ sơ mặc định' : activeWsId);
@@ -35,11 +38,11 @@ async function loadAccountingSnapshot(env, account) {
     const s = String(m || '').trim().toLowerCase();
     if (isAmbiguousTmCkTg(s)) return false;
     const isNeg = /chưa\s*(chuyển khoản|chuyen khoan|ck|thanh toán)|chua\s*(chuyen khoan|ck|thanh toan)/.test(s);
-    return !isNeg && (s === '112' || s.includes('chuyển khoản') || s.includes('chuyen khoan') || s.includes('ngân hàng') || s.includes('bank') || /^ck\b|\bck$/.test(s));
+    return !isNeg && (/^112\d*$/.test(s) || s.includes('chuyển khoản') || s.includes('chuyen khoan') || s.includes('ngân hàng') || s.includes('bank') || /^ck\b|\bck$/.test(s));
   };
   const isCashMethodTg = (m) => {
     const s = String(m || '').trim().toLowerCase();
-    return !s || isAmbiguousTmCkTg(s) || s === '111' || s === 'tm' || s.includes('tiền mặt') || s.includes('tien mat') || s === 'cash';
+    return !!s && !isAmbiguousTmCkTg(s) && (/^111\d*$/.test(s)||s==='tm'||s.includes('tiền mặt')||s.includes('tien mat')||s==='cash');
   };
   const normSellerDayTg = (v) => {
     const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
@@ -81,49 +84,31 @@ async function loadAccountingSnapshot(env, account) {
     }
     if (invKey) seenInv.add(invKey);
     if (v.type === 'Hóa đơn đầu vào') {
-      const pmTg = String(v.paymentMethod || v.payMethod || '').trim();
-      if (amt >= 5000000 && !isBankMethodTg(pmTg)) {
-        // L02 (NĐ 181/2025): HĐ mua vào >= 5tr tiền mặt hoặc chưa rõ cách thanh toán không tự cộng vào vatIn được khấu trừ
-        if (isCashMethodTg(pmTg) && pmTg) {
-          cashRiskCount += 1;
-          vatAtRisk += vatAmt;
-          if (cashRiskItems.length < 5) cashRiskItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)} - tiền mặt)`);
-        } else {
-          pendingPayCount += 1;
-          pendingPayVat += vatAmt;
-          if (pendingPayItems.length < 5) pendingPayItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)} - chờ xác nhận TT)`);
-        }
-        validInputsForAgg.push({ v, amt, r, vatAmt, excluded: true });
-      } else {
-        vatIn += vatAmt;
-        validInputsForAgg.push({ v, amt, r, vatAmt, excluded: false });
-      }
+      const pay=v.paymentMethod||v.payMethod||v.paymentType||'';
+      validInputsForAgg.push({v,amt,r,vatAmt,pay});
     } else {
       vatOut += vatAmt;
     }
   });
   // Gộp hóa đơn đầu vào cùng người bán + cùng ngày theo đúng quy tắc web (NĐ 181/2025)
   const dayCashTotals = new Map();
-  validInputsForAgg.forEach(({ v, amt }) => {
-    const pay = v.paymentMethod || v.payMethod || v.paymentType || '';
-    if (!isBankMethodTg(pay) && isCashMethodTg(pay)) {
-      const dk = normSellerDayTg(v);
-      if (dk) dayCashTotals.set(dk, (dayCashTotals.get(dk) || 0) + amt);
+  for(const {v,amt,pay} of validInputsForAgg){
+    const key=normSellerDayTg(v);
+    if(key&&!isBankMethodTg(pay)&&isCashMethodTg(pay))dayCashTotals.set(key,(dayCashTotals.get(key)||0)+amt);
+  }
+  for(const {v,amt,pay,vatAmt} of validInputsForAgg){
+    const cash=isCashMethodTg(pay),dayTotal=dayCashTotals.get(normSellerDayTg(v))||0;
+    const grouped=cash&&dayTotal>=5000000;
+    if(isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
+    const id=v.code||v.docNo||v.id;
+    if(cash){
+      cashRiskCount++;vatAtRisk+=vatAmt;
+      if(cashRiskItems.length<5)cashRiskItems.push(`${id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)}${amt<5000000?', gộp ngày '+fmtVndTg(dayTotal):''})`);
+    }else{
+      pendingPayCount++;pendingPayVat+=vatAmt;
+      if(pendingPayItems.length<5)pendingPayItems.push(`${id} (${fmtVndTg(amt)} - chờ xác nhận TT)`);
     }
-  });
-  validInputsForAgg.forEach(({ v, amt, r, vatAmt }) => {
-    const dk = normSellerDayTg(v);
-    const dayTotal = dk ? (dayCashTotals.get(dk) || 0) : amt;
-    if ((amt >= 5000000 || dayTotal >= 5000000) && r > 0) {
-      const pay = v.paymentMethod || v.payMethod || v.paymentType || '';
-      if (!isBankMethodTg(pay) && isCashMethodTg(pay)) {
-        cashRiskCount += 1;
-        vatAtRisk += vatAmt;
-        const aggNote = (amt < 5000000 && dayTotal >= 5000000) ? `, gộp ngày ${fmtVndTg(dayTotal)}` : '';
-        if (cashRiskItems.length < 5) cashRiskItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)}${aggNote})`);
-      }
-    }
-  });
+  }
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0;
@@ -178,7 +163,7 @@ async function loadAccountingSnapshot(env, account) {
   const vatBalance = vatOut - vatIn - openingVatCredit;
   return {
     wsName, regime, periodLabel,
-    updatedAt: String(row.updated_at || parsed.updated_at || ''),
+    updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
     voucherCount: vouchers.length,
     entryCount: entries.length,
     revenue: Math.round(revenue),
@@ -192,7 +177,7 @@ async function loadAccountingSnapshot(env, account) {
     vatPayable: vatBalance > 0 ? vatBalance : 0,
     vatCredit: vatBalance < 0 ? -vatBalance : 0,
     dupCount, dupVat, dupItems,
-    cashRiskCount, vatAtRisk, cashRiskItems,
+    cashRiskCount, vatAtRisk, cashRiskItems, pendingPayCount, pendingPayVat, pendingPayItems,
   };
 }
 function accKeyboard() {
@@ -244,7 +229,8 @@ async function accountingTaxScreen(env, account) {
       ? `• VAT phải nộp tạm tính: <b>${fmtVndTg(s.vatPayable)}</b>`
       : `• VAT còn khấu trừ tạm tính: <b>${fmtVndTg(s.vatCredit)}</b>`,
     `• HĐ nghi trùng đã tạm loại: <b>${s.dupCount}</b> (VAT loại trừ: <b>${fmtVndTg(s.dupVat)}</b>)`,
-    `• HĐ mua ≥5tr trả TM / chưa rõ CK: <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
+    `• Chờ xác nhận thanh toán: ${s.pendingPayCount} HĐ · VAT ${fmtVndTg(s.pendingPayVat)}`,
+    `• HĐ mua trả tiền mặt (kể cả gộp ngày): <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
   ];
   if (s.cashRiskItems.length) {
     lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
@@ -267,7 +253,7 @@ async function accountingCheckScreen(env, account) {
     `• Bút toán lệch Nợ/Có: <b>${s.unbalancedCount}</b>`,
     `• Chứng từ sai số tiền/ngày/thuế suất: <b>${s.invalidVoucherCount}</b>`,
     `• Hóa đơn nghi trùng: <b>${s.dupCount}</b> (VAT tạm loại ${fmtVndTg(s.dupVat)})`,
-    `• HĐ đầu vào ≥5tr tiền mặt / thiếu CK: <b>${s.cashRiskCount}</b> (VAT rủi ro ${fmtVndTg(s.vatAtRisk)})`,
+    `• HĐ đầu vào tiền mặt (kể cả gộp ngày): <b>${s.cashRiskCount}</b> (VAT rủi ro ${fmtVndTg(s.vatAtRisk)})`,
     '',
     'Gõ <code>/ai ...</code> để hỏi sâu hơn về cách xử lý các sai lệch trên.',
   ];
@@ -326,7 +312,7 @@ async function aiScreen(env, account, question) {
         provider: p.provider, model: p.default_model, system, userText, deadline,
         imagesBase64: [], maxTokens: 1200, temperature: 0.2,
       });
-      const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
+      const {text}=aiOut;
       if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
       // Slot already reserved atomically in checkAiRateLimit
       return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,

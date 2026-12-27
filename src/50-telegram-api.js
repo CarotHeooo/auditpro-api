@@ -1,3 +1,18 @@
+// Telegram limits visible characters. Leave room for an ellipsis and closing tags.
+function telegramHtml(text){
+  const raw=String(text??'');
+  if(raw.length<=4096)return raw;
+  const open=[];
+  let out='';
+  for(const [token] of raw.matchAll(/<[^>]*>|&(?:#\d+|#x[\da-f]+|[a-z]+);|[\s\S]/giu)){
+    if(out.length+token.length>4000)break;
+    const tag=token.match(/^<(\/?)([a-z0-9-]+)/i);
+    if(tag){if(tag[1])open.pop();else open.push(tag[2]);}
+    out+=token;
+  }
+  return out+'…'+open.reverse().map(tag=>'</'+tag+'>').join('');
+}
+
 async function tgApi(env, method, payload) {
   const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!token) return { ok: false, description: 'Thiếu TELEGRAM_BOT_TOKEN' };
@@ -19,7 +34,7 @@ async function tgApi(env, method, payload) {
 async function sendTelegramTo(env, chatId, text, replyMarkup) {
   if (!chatId) return false;
   const payload = {
-    chat_id: String(chatId), text: String(text).slice(0, 4096), parse_mode: 'HTML',
+    chat_id: String(chatId), text: telegramHtml(text), parse_mode: 'HTML',
     link_preview_options: { is_disabled: true },
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
@@ -29,7 +44,7 @@ async function sendTelegramTo(env, chatId, text, replyMarkup) {
 async function editTelegramTo(env, chatId, messageId, text, replyMarkup) {
   if (!messageId) return sendTelegramTo(env, chatId, text, replyMarkup);
   const payload = {
-    chat_id: String(chatId), message_id: messageId, text: String(text).slice(0, 4096),
+    chat_id: String(chatId), message_id: messageId, text: telegramHtml(text),
     parse_mode: 'HTML', link_preview_options: { is_disabled: true },
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;

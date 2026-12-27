@@ -25,6 +25,7 @@ async function paymentApprovals(request,env,account,url){
     id INTEGER PRIMARY KEY,company TEXT NOT NULL,ref TEXT NOT NULL,amount INTEGER NOT NULL,party TEXT NOT NULL,
     status TEXT NOT NULL,maker TEXT NOT NULL,made TEXT NOT NULL,reviewer TEXT,reviewed TEXT,reason TEXT,
     payer TEXT,paid TEXT,proof TEXT, UNIQUE(company,ref), UNIQUE(company,proof))`).run();
+    await sql('CREATE TABLE IF NOT EXISTS payment_review_history AS SELECT * FROM payment_reviews WHERE 0').run();
   if(get){
     const before=Number(url.searchParams.get('before')||Number.MAX_SAFE_INTEGER);
     if(!Number.isSafeInteger(before))return reply({error:'Sai trang'},400);
@@ -38,12 +39,27 @@ async function paymentApprovals(request,env,account,url){
   if(!ref||ref.length>100||!party||party.length>160||!Number.isSafeInteger(amount)||amount<=0)return invalid();
   let result;
   if(team.role==='maker'&&b.action==='submit'){
-    result=await sql("INSERT OR IGNORE INTO payment_reviews(company,ref,amount,party,status,maker,made) VALUES(?,?,?,?,'pending',?,?)").bind(company,ref,amount,party,actor,at).run();
+    // Retain the rejected revision and reason in a separate audit trail.
+
+    const old=await sql('SELECT * FROM payment_reviews WHERE company=? AND ref=?').bind(company,ref).first();
+    if(old?.status==='rejected'&&old.maker===actor){
+      if(b.made&&b.made!==old.made)return reply({error:'Phiên bản đã thay đổi.'},409);
+      const made=new Date(Math.max(Date.parse(old.made)+1,Date.now())).toISOString();
+      const cond=" WHERE id=? AND status='rejected' AND made=?";
+      const args=[old.id,old.made];
+      const saved=await env.DB.batch([
+        sql('INSERT INTO payment_review_history SELECT * FROM payment_reviews'+cond).bind(...args),
+        sql("UPDATE payment_reviews SET amount=?,party=?,made=?,status='pending',reason=NULL,reviewer=NULL,reviewed=NULL"+cond).bind(amount,party,made,...args)
+      ]);
+      result=saved[1];
+    }else{
+      result=await sql("INSERT OR IGNORE INTO payment_reviews(company,ref,amount,party,status,maker,made) VALUES(?,?,?,?,'pending',?,?)").bind(company,ref,amount,party,actor,at).run();
+    }
   }else if(team.role==='reviewer'&&['approve','reject'].includes(b.action)){
     const reason=clean(b.reason);
     if(reason.length>300||b.action==='reject'&&!reason)return invalid();
-    result=await sql("UPDATE payment_reviews SET status=?,reviewer=?,reviewed=?,reason=? WHERE company=? AND ref=? AND amount=? AND party=? AND status='pending' AND maker<>?")
-      .bind(b.action==='approve'?'approved':'rejected',actor,at,reason,company,ref,amount,party,actor).run();
+    result=await sql("UPDATE payment_reviews SET status=?,reviewer=?,reviewed=?,reason=? WHERE company=? AND ref=? AND amount=? AND party=? AND status='pending' AND maker<>? AND (made=? OR (?='' AND NOT EXISTS (SELECT 1 FROM payment_review_history h WHERE h.id=payment_reviews.id)))")
+      .bind(b.action==='approve'?'approved':'rejected',actor,at,reason,company,ref,amount,party,actor,b.made||'',b.made||'').run();
   }else if(team.role==='payer'&&b.action==='paid'){
     const proof=key(b.proof);
     if(!proof||proof.length>100)return invalid();

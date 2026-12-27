@@ -79,17 +79,10 @@ async function routeTelegramCallback(env, account, data, chatType) {
   }
   return menuScreen(env, chatType, account);
 }
-const _recentTgUpdates = new Set();
-function isDuplicateTgUpdate(updateId) {
-  if (updateId === undefined || updateId === null) return false;
-  const k = String(updateId);
-  if (_recentTgUpdates.has(k)) return true;
-  _recentTgUpdates.add(k);
-  if (_recentTgUpdates.size > 500) {
-    const first = _recentTgUpdates.values().next().value;
-    _recentTgUpdates.delete(first);
-  }
-  return false;
+async function isDuplicateTgUpdate(db,updateId){
+  if(updateId==null)return false;
+  const r=await db.prepare('INSERT OR IGNORE INTO telegram_updates(id,received) VALUES(?,?)').bind(String(updateId),nowISO()).run();
+  return r.meta.changes===0;
 }
 async function handleTelegram(request, env) {
   await ensureSchema(env);
@@ -99,7 +92,14 @@ async function handleTelegram(request, env) {
   if (!timingSafeEqualStr(got, secret)) return new Response('Forbidden', { status: 403 });
   let update;
   try { update = await request.json(); } catch { return new Response('OK'); }
-  if (update && isDuplicateTgUpdate(update.update_id)) return new Response('OK');
+  if (update && await isDuplicateTgUpdate(env.DB,update.update_id)) return new Response('OK');
+  try { return await processTelegramUpdate(request,env,update); }
+  catch(error){
+    if(update?.update_id!=null)await env.DB.prepare('DELETE FROM telegram_updates WHERE id=?').bind(String(update.update_id)).run();
+    throw error;
+  }
+}
+async function processTelegramUpdate(request,env,update){
   const origin = new URL(request.url).origin;
 
   if (update.callback_query) {
