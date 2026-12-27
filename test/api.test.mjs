@@ -62,7 +62,7 @@ function createMockFiles() {
     async get(k) {
       const item = map.get(k);
       if (!item) return null;
-      return { body: item.body, httpMetadata: item.httpMetadata, text: async () => String(item.body) };
+      return { body:item.body,size:Buffer.byteLength(item.body),arrayBuffer:async()=>Uint8Array.from(Buffer.from(item.body)).buffer,httpMetadata: item.httpMetadata, text: async () => String(item.body) };
     },
     async list({ prefix = '', cursor='0', limit=1000 } = {}) {
       const objects = [];
@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.24', async () => {
+test('health trả phiên bản 2.4.26', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.24');
+  assert.equal(r.data.version, '2.4.26');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -771,7 +771,7 @@ test('Telegram separates CSV notice, device summary, synced ledger, failed deliv
  const h=createHarness({TELEGRAM_BOT_TOKEN:'test'}),{token,user}=await h.bootstrapAndLogin();
  const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
  const sent=[];
- globalThis.fetch=async(_,opt)=>{sent.push(JSON.parse(opt.body));return Response.json({ok:true})};
+ globalThis.fetch=async(_,opt)=>{sent.push(opt.body instanceof FormData?opt.body:JSON.parse(opt.body));return Response.json({ok:true})};
  const report=text=>h.call('POST','/api/telegram',{token,body:{text}});
  assert.equal((await report('')).status,400);
  assert.equal((await report('Sổ')).status,409);
@@ -790,8 +790,91 @@ test('Telegram separates CSV notice, device summary, synced ledger, failed deliv
  const msg=sent.pop().text;
  assert.match(msg,/Bút toán đã ghi: 2/);assert.match(msg,/Lợi nhuận: 3\.000\.000đ/);
  await h.call('POST','/api/files/upload',{token,body:{name:'original.csv',base64:btoa('a,b\n1,2'),contentType:'text/csv'}});
- const notice=sent.pop().text;
- assert.match(notice,/Đã lưu tệp trên R2/);assert.doesNotMatch(notice,/evidence\/|original.csv/);
+ const attachment=sent.pop();
+ assert.equal(attachment.get('document').name,'original.csv');
+ assert.equal(await attachment.get('document').text(),'a,b\n1,2');
+ assert.doesNotMatch(attachment.get('caption'),/evidence\//);
  globalThis.fetch=async()=>Response.json({ok:false});
  assert.equal((await report('Sổ')).status,502);
+});
+
+test('Telegram multipart retains evidence bytes, name and MIME, handles duplicate, manual resend and failure',async t=>{
+ const h=createHarness({TELEGRAM_BOT_TOKEN:'test'}),{token,user}=await h.bootstrapAndLogin();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ const link=chat=>h.DB.prepare("INSERT INTO telegram_links(chat_id,account_id,telegram_user_id,linked_at) VALUES(?,?,?,?)").bind(chat,user.id,chat,new Date().toISOString()).run();
+ await link('123');
+ const received=[];
+ globalThis.fetch=async(url,opt)=>{
+   const req=new Request(url,opt), form=await req.formData(),doc=form.get('document');
+   received.push({url,chat:form.get('chat_id'),name:doc.name,type:doc.type,bytes:Buffer.from(await doc.arrayBuffer())});
+   return Response.json({ok:true,result:{document:{file_id:'file',file_size:doc.size}}});
+ };
+ const upload=(name,bytes,extra={})=>h.call('POST','/api/files/upload',{token,body:{name,base64:bytes.toString('base64'),...extra}});
+ const resend=(key,extra={})=>h.call('POST','/api/files/telegram',{token,body:{key,...extra}});
+ const fixtures=[
+  ['original_0123456789.csv','Sổ cái tháng 12.csv','text/csv',Buffer.from('\ufeffNgày,Giá\r\n2026-12-01,5050\r\n')],
+  ['scan.pdf','scan.pdf','application/pdf',Buffer.from('%PDF-1.4\n%%EOF')],
+  ['a.jpg','a.jpg','image/jpeg',Buffer.from([255,216,255,224,12,0,255,217])],
+  ['abc.xml','abc.xml','application/xml',Buffer.from('<Invoice/>')],
+  ['file.xlsx','file.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',Buffer.from([80,75,3,4,0,1,2])],
+ ];
+ let key;
+ for(const [name,originalName,type,bytes] of fixtures){
+  const r=await upload(name,bytes,{originalName});
+  assert.equal(r.status,201);
+  assert.equal(r.data.telegram.sent,true);
+  assert.deepEqual(received.at(-1),{url:'https://api.telegram.org/bottest/sendDocument',chat:'123',name:originalName,type,bytes});
+  key??=r.data.key;
+ }
+ const [name,originalName,,bytes]=fixtures[0];
+ assert.equal((await upload(name,bytes)).data.deduplicated,true);
+ assert.equal(received.length,fixtures.length);
+ assert.equal((await resend(key,{name:originalName})).data.sent,true);
+ assert.deepEqual(received.at(-1),received[0]);
+ assert.equal((await resend('evidence/other/x.csv')).status,404);
+ assert.equal((await resend(key,{sha256:'wrong'})).status,409);
+ const backup=await upload('accounting_default.json',Buffer.from('{"data":{}}'));
+ assert.equal(backup.data.category,'backup');
+ assert.equal((await resend(backup.data.key)).status,404);
+ await h.DB.prepare("UPDATE cloud_files SET category='docs' WHERE key=?").bind(backup.data.key).run();
+ assert.equal((await resend(backup.data.key)).status,404);
+ await link('999');
+ assert.equal((await resend(key)).status,502);
+ assert.equal(received.length,fixtures.length+1);
+ await h.DB.prepare("DELETE FROM telegram_links WHERE chat_id='999'").run();
+ globalThis.fetch=async()=>Response.json({ok:false},{status:429});
+ const limited=await upload('file.csv',Buffer.from('foo,bar'));
+ assert.equal(limited.status,201);assert.equal(limited.data.telegram.sent,false);
+ assert.ok(h.FILES._map.has(limited.data.key));
+ assert.equal((await resend(key)).status,502);
+ globalThis.fetch=async()=>{throw Error('offline')};
+ assert.equal((await resend(key)).data.sent,false);
+});
+
+test('Locked months preserve existing journal lines, vouchers and period totals during sync',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const item={store:'app_state',id:'accounting_state_ws_A',data:{workspaceId:'A',state:{
+  lockedPeriods:[{period:'2026-12'}],
+  vouchers:[{id:'v1',docDate:'29/12/2026',amount:100000}],
+  journalEntries:[{id:'j1',date:'2026-12-10',lines:[{account:'111',debit:100000},{account:'511',credit:100000}]}]
+ }}};
+ const push=record=>h.call('POST','/api/sync/push',{token,body:{items:[record]}});
+ const first=await push(item);
+ assert.equal(first.data.upserted,1);
+ item.base_updated_at=first.data.server_time;
+ for(const edit of [
+   s=>{s.journalEntries[0].lines[0].debit=200000;s.journalEntries[0].lines[1].credit=200000},
+   s=>s.journalEntries.pop(),s=>s.vouchers.pop(),
+   s=>s.vouchers.push({id:'v2',docDate:'2026-12-02'}),
+   s=>s.journalEntries[0].date='2027-01-01'
+ ]){
+  const changed=structuredClone(item);edit(changed.data.state);
+  const r=await push(changed);
+  assert.equal(r.status,409,JSON.stringify(r.data));
+  assert.equal(r.data.code,'PERIOD_LOCKED');
+ }
+ const read=await h.call('GET','/api/sync/pull',{token});
+ assert.deepEqual(read.data.items[0].data,item.data);
+ item.data.state.vouchers.push({id:'v3',docDate:'2027-01-01',amount:3});
+ assert.equal((await push(item)).data.upserted,1);
 });
