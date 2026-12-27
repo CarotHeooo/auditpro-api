@@ -89,7 +89,7 @@ async function protectedEvidence(db,accountId,key,sha){
   };
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(evidenceMonth);
-  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
+  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1' AND deleted=0").bind(accountId).first();
   const scans=[];
   if(raw){
     // Unknown queue formats cannot rule out links to locked evidence.

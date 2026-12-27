@@ -7,12 +7,20 @@ async function overviewScreen(env, account) {
   const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
   const last = await env.DB.prepare(
     'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+  const s=await loadAccountingSnapshot(env,account);
+  const ledger = s ? [
+    '📒 <b>Kế toán trên Cloud</b> · '+esc(s.wsName)+' · '+esc(s.periodLabel),
+    'Đồng bộ: '+esc(formatDateTimeVN(s.updatedAt)),
+    'Chứng từ: '+s.voucherCount+' · Bút toán đã ghi: '+s.entryCount,
+    ...(s.entryCount ? ['Doanh thu: '+fmtVndTg(s.revenue),'Chi phí: '+fmtVndTg(s.expenses),'Lợi nhuận: '+fmtVndTg(s.profit)]
+      : ['Chưa có bút toán đã ghi trong kỳ.'])
+  ] : ['📒 Chưa có sổ kế toán đồng bộ. Chọn “Lưu trên Cloud” trong ứng dụng.'];
   return {
     text: ['📊 <b>Tổng quan AuditPro</b>', `Tài khoản: <b>@${esc(account.username)}</b>`,
       `🗂 Cuộc kiểm toán: <b>${counts.audits || 0}</b>`, `⚠️ Phát hiện: <b>${counts.findings || 0}</b>`,
-      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Tổng bản ghi: <b>${total}</b>`,
+      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Bản ghi ngoài sổ kế toán: <b>${total}</b>`,
       `💾 Backup: <b>${b ? b.c : 0}</b> bản`,
-      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.'].join('\n'),
+      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.', '', ...ledger, 'Tệp R2 lưu riêng, không tự ghi sổ.'].join('\n'),
     keyboard: { inline_keyboard: [
       [btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')],
       [btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký', 'logs')], menuRow()] },

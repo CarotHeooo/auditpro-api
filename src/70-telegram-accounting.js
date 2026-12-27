@@ -26,7 +26,7 @@ async function loadAccountingSnapshot(env, account) {
   const periodLabel = String(st.periodLabel || (pStart ? pStart.slice(0, 7) : 'Hiện tại'));
   const regime = String(st.regime || 'TT99_2025');
   const vouchers = Array.isArray(st.vouchers) ? st.vouchers.filter((v) => v && !v.voided) : [];
-  const entries = Array.isArray(st.journalEntries) ? st.journalEntries.filter((e) => e && !e.voided && e.status !== 'void' && e.status !== 'draft') : [];
+  const entries = Array.isArray(st.journalEntries) ? st.journalEntries.filter((e) => e && !e.voided && (!e.status || e.status === 'posted')) : [];
 
   const inPeriod = (d) => (!pStart || !pEnd || !isIsoDateTg(d) || (d >= pStart && d <= pEnd));
   const seenInv = new Set();
@@ -115,15 +115,15 @@ async function loadAccountingSnapshot(env, account) {
   entries.forEach((e) => {
     if (!inPeriod(e.date)) return;
     const lines = Array.isArray(e.lines) ? e.lines : [];
+    const closing = e.isClosing===true || lines.some(ln=>String(ln?.account||'').startsWith('911'));
     let dSum = 0, cSum = 0;
     lines.forEach((ln) => {
       const acc = String((ln && ln.account) || '').trim();
       const d = Number((ln && ln.debit) || 0) || 0;
       const c = Number((ln && ln.credit) || 0) || 0;
       dSum += d; cSum += c;
-      if (!e.isClosing) {
-        if (acc.startsWith('511') || acc.startsWith('515') || acc.startsWith('711')) revenue += (c - d);
-        if (acc.startsWith('521')) revenue -= (d - c);
+      if (!closing) {
+        if (acc.startsWith('5') || acc.startsWith('7')) revenue += (c - d);
         if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
       }
     });
@@ -164,8 +164,8 @@ async function loadAccountingSnapshot(env, account) {
   return {
     wsName, regime, periodLabel,
     updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
-    voucherCount: vouchers.length,
-    entryCount: entries.length,
+    voucherCount: vouchers.filter(v=>inPeriod(v.docDate)).length,
+    entryCount: entries.filter(e=>inPeriod(e.date)).length,
     revenue: Math.round(revenue),
     expenses: Math.round(expenses),
     profit: Math.round(revenue - expenses),
@@ -191,7 +191,7 @@ async function accountingSummaryScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
   if (!s) {
     return {
-      text: '📒 <b>Kế toán — Chưa có dữ liệu đồng bộ</b>\n\nTrên web AuditPro, mở tab <b>Kế Toán</b> rồi bấm <b>Admin ▾ → Lưu Cloud</b> để đồng bộ sổ sách lên Cloudflare. Sau đó bấm lại nút này hoặc gõ <code>/ketoan</code>.',
+      text: '📒 <b>Kế toán — Chưa có dữ liệu đồng bộ</b>\n\nTrên web AuditPro, mở tab <b>Kế Toán</b> rồi bấm <b>Lưu trên Cloud</b> để đồng bộ sổ sách lên Cloudflare. Sau đó bấm lại nút này hoặc gõ <code>/ketoan</code>.',
       keyboard: { inline_keyboard: [menuRow()] },
     };
   }
@@ -209,6 +209,8 @@ async function accountingSummaryScreen(env, account) {
       ? `→ Phải nộp GTGT: <b>${fmtVndTg(s.vatPayable)}</b>`
       : `→ Còn được khấu trừ GTGT: <b>${fmtVndTg(s.vatCredit)}</b>`,
   ];
+  if (!s.entryCount) lines.splice(4,3,'Chưa có bút toán đã ghi trong kỳ. Chưa đủ dữ liệu tính kết quả kinh doanh.');
+  if (!s.entryCount && !s.voucherCount) return {text:lines.slice(0,5).join('\n'),keyboard:accKeyboard()};
   if (s.cashRiskCount || s.dupCount || s.unbalancedCount) {
     lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ ≥5tr TM • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
   } else {

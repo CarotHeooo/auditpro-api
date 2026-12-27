@@ -94,13 +94,13 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
             if (/location is not supported/i.test(msg)) break;
             continue;
           }
-          if (data.candidates?.[0]?.finishReason === "MAX_TOKENS") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+          if (data.candidates?.[0]?.finishReason === "MAX_TOKENS") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
           const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
           const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
           if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
-          if(err.code==='PROVIDER_LIMIT')throw err;
+          if(err.code==='PROVIDER_LIMIT'||err.code==='MAX_TOKENS')throw err;
           gemErr = err;
         } finally {
           ctrl.signal.removeEventListener('abort',cancelModel);
@@ -125,7 +125,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       checkProviderLimit(res);
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
-      if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+      if (data.stop_reason === "max_tokens") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
     return { text: (data.content || []).map((c) => c.text || '').join('\n'), actualModel: model, fallbackUsed: false };
     }
     const map = {
@@ -151,7 +151,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     checkProviderLimit(res);
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
-    if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+    if (data.choices?.[0]?.finish_reason === "length") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
     return { text: (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '', actualModel: model, fallbackUsed: false };
   } catch (err) {
     if(ctrl.signal.aborted||err?.name==='AbortError')throw timeout();

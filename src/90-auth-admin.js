@@ -147,7 +147,12 @@ async function handleAdminUsers(request, env, account, path) {
     const body = await readJson(request) || {};
     const displayName = body.display_name === undefined
       ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
-    const disabled = body.disabled === undefined ? Boolean(target.disabled) : Boolean(body.disabled);
+    let disabled = Boolean(target.disabled);
+    if (body.disabled !== undefined) {
+      if ([true,1,'true'].includes(body.disabled)) disabled = true;
+      else if ([false,0,'false'].includes(body.disabled)) disabled = false;
+      else return jsonResp({error:'disabled chỉ nhận true, false, "true", "false", 1 hoặc 0.'},400,request,env);
+    }
     const role = body.role === undefined ? target.role : String(body.role || '').trim().toLowerCase();
     if (role !== 'admin' && role !== 'user') {
       return jsonResp({ error: 'Vai trò không hợp lệ (chỉ chấp nhận "user" hoặc "admin").' }, 400, request, env);

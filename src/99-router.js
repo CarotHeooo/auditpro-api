@@ -177,7 +177,7 @@ export default {
           });
           if (data && data.ok) sent++;
         }
-        return jsonResp({ ok: sent > 0, sent }, sent ? 200 : 502, request, env);
+        return jsonResp(sent ? {ok:true,sent} : {ok:false,sent:0,error:'Bot chưa gửi được báo cáo. Kiểm tra kết nối và quyền nhắn tin Telegram.'},sent?200:502,request,env);
       }
       if (request.method === 'POST' && path === '/api/telegram/set-webhook') {
         if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới cài webhook.' }, 403, request, env);
@@ -415,10 +415,14 @@ export default {
       if (request.method === 'GET' && path === '/api/files') {
         const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200, cursor:url.searchParams.get('cursor')||undefined });
         const metaRows = new Map();
-        try {
-          const mr = await env.DB.prepare('SELECT key, sha256, category, ref_count FROM cloud_files WHERE account_id = ?').bind(account.id).all();
-          for (const r of (mr.results || [])) metaRows.set(String(r.key), r);
-        } catch (_) {}
+        const keys = (listed.objects || []).map(o=>o.key);
+        // D1 limits bound parameters per query. Only read the current R2 page.
+        for(let i=0;i<keys.length;i+=90){
+          const part=keys.slice(i,i+90);
+          const mr=await env.DB.prepare(`SELECT key, sha256, category, ref_count FROM cloud_files
+            WHERE account_id=? AND key IN (${part.map(()=>'?').join(',')})`).bind(account.id,...part).all();
+          for (const r of mr.results) metaRows.set(String(r.key), r);
+        }
         const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => {
           const m = metaRows.get(String(o.key));
           return {
@@ -508,7 +512,7 @@ export default {
           }
         } else {
           await notifyAccount(ctx, env, account.id,
-            `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
+            `📎 <b>Đã lưu tệp trên R2</b>\nTài khoản: @${esc(account.username)}\n${esc(check.ext.slice(1).toUpperCase())} · ${bin.length} byte\nTải tệp không tự ghi sổ. Để gửi số liệu trên máy, chọn “Gửi báo cáo Telegram” trong ứng dụng.`);
         }
         return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
@@ -662,6 +666,10 @@ export default {
               tried: [...tried, { provider: c.provider, model: actualModel, ok: true }]
             }, 200, request, env);
           } catch (err) {
+            if(err.code==='MAX_TOKENS'){
+              await releaseAiRateLimitSlot(env,account.id,rl.action||'ai_chat',rl.slotDetail);
+              return jsonResp({ok:false,code:'MAX_TOKENS',error:'Phản hồi AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu hoặc yêu cầu trả lời ngắn hơn.'},422,request,env);
+            }
             lastErr = err;
             console.warn('AI provider',c.provider,err.code||'PROVIDER_ERROR');
             tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
