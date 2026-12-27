@@ -16,6 +16,7 @@ async function handleBootstrap(request, env) {
     return jsonResp({ error: 'Sai AUTH_TOKEN. Chỉ dùng AUTH_TOKEN một lần để tạo admin đầu tiên.' }, 401, request, env);
   }
   const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
   const username = String(body.username || '').trim().toLowerCase();
   const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
   const password = String(body.password || '');
@@ -38,6 +39,7 @@ async function handleBootstrap(request, env) {
 }
 async function handleLogin(request, env) {
   const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
   const username = String(body.username || '').trim().toLowerCase();
   const password = String(body.password || '');
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -97,6 +99,7 @@ async function handleAdminUsers(request, env, account, path) {
   }
   if (request.method === 'POST' && path === '/api/admin/users') {
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const username = String(body.username || '').trim().toLowerCase();
     const displayName = String(body.display_name || '').trim().slice(0, 80) || username;
     const password = String(body.password || '');
@@ -128,6 +131,7 @@ async function handleAdminUsers(request, env, account, path) {
   if (request.method === 'POST' && m[2]) {
     if (target.id === account.id) return jsonResp({ error: 'Admin tự đổi mật khẩu trong phần Tài khoản.' }, 400, request, env);
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const password = String(body.password || '');
     if (!validPassword(password)) return jsonResp({ error: 'Mật khẩu tạm phải từ 8 ký tự.' }, 400, request, env);
     const pw = await hashPassword(password); const now = nowISO();
@@ -145,6 +149,7 @@ async function handleAdminUsers(request, env, account, path) {
   }
   if (request.method === 'PATCH' && !m[2]) {
     const body = await readJson(request) || {};
+    if(body.__bodyTooLarge)return jsonResp({error:'Dữ liệu vượt giới hạn.'},413,request,env);
     const displayName = body.display_name === undefined
       ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
     let disabled = Boolean(target.disabled);

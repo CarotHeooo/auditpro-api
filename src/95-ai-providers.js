@@ -53,7 +53,7 @@ function checkProviderLimit(res){
 }
 async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {
   const rawImgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
-  const imgs = rawImgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
+  const imgs = rawImgs.map(url=>typeof url==='string'?url.replace(/\s/g,'').replace(/^data:image\/([a-z]+);base64,/i,(_,ext)=>'data:image/'+ext.toLowerCase()+';base64,'):url).filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
   if (rawImgs.length > 0 && imgs.length < rawImgs.length) {
     throw new Error('Ảnh đính kèm không hợp lệ hoặc sai định dạng (chỉ nhận data:image/(png|jpeg|webp|gif);base64,...) — từ chối chạy kiểu text-only.');
   }

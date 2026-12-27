@@ -59,7 +59,7 @@ async function notifyAccount(ctx, env, accountId, text) {
       const res = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
         .bind(accountId).all();
       for (const r of (res.results || [])) await sendTelegramTo(env, r.chat_id, text);
-    } catch (_) {}
+    } catch (_) { console.warn('[AuditPro] notifyTelegram'); }
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(p);
 }

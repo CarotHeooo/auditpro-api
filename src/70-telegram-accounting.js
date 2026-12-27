@@ -17,7 +17,9 @@ async function loadAccountingSnapshot(env, account) {
   const dedicated=await env.DB.prepare("SELECT data,updated_at,deleted FROM records WHERE account_id=? AND store='app_state' AND id=?")
     .bind(account.id,'accounting_state_ws_'+activeWsId).first();
   if(dedicated?.deleted)return null;
-  const st=dedicated?JSON.parse(dedicated.data).state:parsed.states[activeWsId];
+  let st;
+  try{st=dedicated?JSON.parse(dedicated.data).state:parsed.states[activeWsId];}
+  catch{return null;}
   if (!st || typeof st !== 'object') return null;
   const wsMeta = Array.isArray(parsed.workspaces) ? parsed.workspaces.find((w) => w && w.id === activeWsId) : null;
   const wsName = (wsMeta && wsMeta.name) ? String(wsMeta.name) : (activeWsId === 'default' ? 'Hồ sơ mặc định' : activeWsId);
@@ -31,6 +33,7 @@ async function loadAccountingSnapshot(env, account) {
   const inPeriod = d => isIsoDateTg(d) && (!pStart || d>=pStart) && (!pEnd || d<=pEnd);
   function vatPaymentKind(method) {
     const s = String(method || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
+    if(/^(?:thanh toan\s+)?khong dung tien mat[.]?$/.test(s))return 'noncash';
     if (/\b(chua|khong|not|unpaid)\b/.test(s)) return 'pending';
     const bank = /^(?:tk\s*)?112\d*$|chuyen\s*khoan|ngan\s*hang|\bbank\b|\bck\b/.test(s);
     const cash = /^(?:tk\s*)?111\d*$|\btm\b|tien\s*mat|\bcash\b/.test(s);
@@ -40,7 +43,7 @@ async function loadAccountingSnapshot(env, account) {
   function periodVat(rows) {
     const seenInv = new Set();
     const isCashMethodTg = m => vatPaymentKind(m)==='cash';
-    const isBankMethodTg = m => vatPaymentKind(m)==='bank';
+    const isBankMethodTg = m => ['bank','noncash'].includes(vatPaymentKind(m));
     const normSellerDayTg = (v) => {
       const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
       return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
@@ -318,7 +321,7 @@ async function aiScreen(env, account, question) {
         `BT lệch=${accSnap.unbalancedCount}.`
       );
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] accountingNotification'); }
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;

@@ -46,6 +46,11 @@ function verifyUploadBytes(name, contentType, bin) {
   const head = Array.from(bin.slice(0, 12));
   const startsWith = (sig) => sig.every((b, i) => head[i] === b);
   const textHead = new TextDecoder('utf-8', { fatal: false }).decode(bin.slice(0, 512)).trimStart().toLowerCase();
+  if(ext==='.xml'){
+    const xml=new TextDecoder().decode(bin);
+    if(xml.includes('\0')||/<\s*(?:[\w.-]+:)?(?:svg|script|html|iframe|object|embed)\b|<!doctype\b|<\?xml-stylesheet\b/i.test(xml))
+      return {ok:false,error:'XML chứa nội dung không được hỗ trợ.'};
+  }
   // Chặn tuyệt đối HTML / SVG / script giả mạo
   if (/^<!doctype\s+html|^<html|^<script|^<svg|^<\?php/.test(textHead)) {
     return { ok: false, error: 'Nội dung file chứa mã HTML/SVG/script bị chặn.' };

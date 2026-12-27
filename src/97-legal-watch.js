@@ -9,7 +9,17 @@ async function lawMetadata([code,url]){
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),8000);
   try{
-    const response=await fetch(url,{redirect:'error',signal:controller.signal,cache:'no-store'});
+    let target=new URL(url),response;
+    for(let hop=0;hop<=3;hop++){
+      response=await fetch(target.href,{redirect:'manual',signal:controller.signal,cache:'no-store'});
+      if(![301,302,303,307,308].includes(response.status))break;
+      const location=response.headers.get('location');
+      if(!location)throw Error();
+      const next=new URL(location,target);
+      if(next.origin!==target.origin||next.username||next.password)throw Error();
+      await response.body?.cancel();
+      target=next;
+    }
     if(!response.ok||!response.headers.get('content-type')?.includes('text/html'))throw Error();
     const stream=response.body.getReader(),decoder=new TextDecoder();
     let html='',size=0;
@@ -25,8 +35,11 @@ async function lawMetadata([code,url]){
     const text=html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,' ').replace(/<[^>]*>|&nbsp;/g,' ').replace(/\s+/g,' ');
     const pos=text.indexOf(code);
     if(!title||pos<0||!title.includes(code))throw Error();
-    const date=text.slice(pos).match(/(?:Ngày có hiệu lực|Hiệu lực)\s*:?\s*(\d{2}[-/]\d{2}[-/]\d{4})/i)?.[1];
+    const section=text.slice(pos,pos+1800).split(/\b\d+\/\d{4}\/[A-ZĐ]{2,}(?:-[A-ZĐ]+)?/i).slice(1);
+    const date=section[0]?.match(/(?:Ngày có hiệu lực|Hiệu lực)\s*:?\s*(\d{2}[-/]\d{2}[-/]\d{4})/i)?.[1];
     if(!date)throw Error();
+    const iso=date.split(/[-/]/).reverse().join('-');
+    if(!isIsoDateTg(iso))throw Error();
     const files=Array.from(html.matchAll(/href=["']([^"'?#]+\.pdf)/gi),m=>m[1]).sort();
     return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files]))};
   }catch{return {code,url,read:false};}

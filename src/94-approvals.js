@@ -16,6 +16,7 @@ async function paymentApprovals(request,env,account,url){
   const get=request.method==='GET';
   if(!get&&request.method!=='POST')return reply({error:'Sai phương thức'},405);
   const b=get?{}:await readJson(request,4096)||{};
+  if(b.__bodyTooLarge)return reply({error:'Dữ liệu duyệt chi vượt 4096 byte.'},413);
   const company=get?url.searchParams.get('company'):b.company;
   if(get&&!company)return reply({teams,actor});
   const team=teams.find(x=>x.company===company);

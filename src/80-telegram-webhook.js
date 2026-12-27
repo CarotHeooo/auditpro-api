@@ -20,6 +20,9 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
     { command: 'whoami', description: 'Tài khoản đang liên kết' },
     { command: 'unlink', description: 'Hủy liên kết chat này' },
     { command: 'tongquan', description: 'Tổng quan số liệu' },
+    { command: 'ketoan', description: 'Tổng quan kế toán' },
+    { command: 'thue', description: 'Thuế GTGT' },
+    { command: 'soatloi', description: 'Soát lỗi kế toán' },
     { command: 'kiemtoan', description: 'Danh sách cuộc kiểm toán' },
     { command: 'phathien', description: 'Danh sách phát hiện' },
     { command: 'tailieu', description: 'Tài liệu và bằng chứng' },
@@ -34,6 +37,9 @@ async function setupTelegram(env, account, chatId, chatType, origin) {
   ] });
   lines.push(`${cmds.ok ? '✅' : '❌'} Danh sách lệnh khi gõ /`, '', 'Xong. Gõ /menu để thao tác.');
   return { text: lines.join('\n'), keyboard: mainKeyboard(env, chatType, account) };
+}
+function readOnlyAccount(account){
+  return ['readonly','viewer','read_only'].includes(String(account?.role).trim().toLowerCase());
 }
 async function getLinkedAccount(env, chatId) {
   const row = await env.DB.prepare(
@@ -63,6 +69,8 @@ async function routeTelegramCallback(env, account, data, chatType) {
     return { text: 'Mã mục này quá dài cho nút bấm Telegram. Hãy mở AuditPro để xem mục đó.',
       keyboard: { inline_keyboard: [menuRow()] } };
   }
+  if(readOnlyAccount(account)&&(data==='backup_now'||data.startsWith('fs:')))
+    return {text:'Tài khoản chỉ được xem dữ liệu.',keyboard:{inline_keyboard:[menuRow()]}};
   if (data === 'backup_now') {
     const b = await createSnapshotBackup(env, account, 'Tạo từ Telegram');
     return backupsScreen(env, account, `✅ Đã tạo backup <code>${esc(b.id)}</code> gồm ${b.recordCount} bản ghi.`);
@@ -218,7 +226,11 @@ async function processTelegramUpdate(request,env,update){
       return new Response('OK');
     }
     if (!account) {
-      if (msg.photo || msg.document) {
+      if(readOnlyAccount(account)&&(msg.photo||msg.document||['/taobackup','/taophathien','/ghichu'].includes(cmd))){
+      await sendTelegramTo(env,chatId,'Tài khoản chỉ được xem dữ liệu.');
+      return new Response('OK');
+    }
+    if (msg.photo || msg.document) {
         await sendTelegramTo(env, chatId, 'Chat này chưa liên kết tài khoản nên bot chưa lưu file. Gõ /menu để xem cách liên kết.');
         return new Response('OK');
       }
@@ -229,6 +241,10 @@ async function processTelegramUpdate(request,env,update){
 
     if (chatType !== 'private' || (account.telegram_user_id && msg.from && String(msg.from.id) !== String(account.telegram_user_id))) {
       await sendTelegramTo(env, chatId, '⛔ Tài khoản Telegram không khớp người liên kết hoặc không phải chat riêng.');
+      return new Response('OK');
+    }
+    if(readOnlyAccount(account)&&(msg.photo||msg.document||['/taobackup','/taophathien','/ghichu'].includes(cmd))){
+      await sendTelegramTo(env,chatId,'Tài khoản chỉ được xem dữ liệu.');
       return new Response('OK');
     }
     if (msg.photo || msg.document) {

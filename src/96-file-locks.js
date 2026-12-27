@@ -1,6 +1,13 @@
 // Periods come from the account's persisted D1 books, never from DELETE parameters.
+function readProtectedBook(raw){
+  try{
+    const value=JSON.parse(raw);
+    if(value&&typeof value==='object'&&!Array.isArray(value))return value;
+  }catch{ /* stop destructive operations on corrupted evidence */ }
+  throw Object.assign(Error('Book unreadable'),{code:'BOOK_UNREADABLE'});
+}
 function periodBooks(row) {
-  const data=JSON.parse(row.data);
+  const data=readProtectedBook(row.data);
   if(row.id==='accounting_state_v1')return Object.entries(data.states||{default:data.state||data});
   return [[row.id.slice('accounting_state_ws_'.length),data.state||data]];
 }
@@ -90,7 +97,7 @@ async function checkLockRevision(db,account,it){
       const saved=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0")
         .bind(account.id,'accounting_state_ws_'+ws).first();
       if(!saved)return false;
-      fresh=JSON.parse(saved.data).state;
+      fresh=readProtectedBook(saved.data).state;
     }
     const prior=lockedMonths(prev);
     if(!prior.size)continue;
@@ -133,7 +140,7 @@ async function protectedEvidence(db,accountId,key,sha){
       if(refs(row))scans.push(row);
     }
   }
-  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
+  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>readProtectedBook(r.data)).filter(refs);
   let identified=false;
   for(const {ws,state,months} of books){
     const applies=r=>!(r.profileId||r.workspaceId)||(r.profileId||r.workspaceId)===ws;

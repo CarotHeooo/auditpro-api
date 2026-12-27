@@ -40,7 +40,7 @@ async function releaseAiRateLimitSlot(env, accountId, actionName, slotDetail) {
   try {
     await env.DB.prepare('DELETE FROM sync_log WHERE account_id = ? AND action = ? AND detail = ?')
       .bind(String(accountId), String(actionName || 'ai_chat'), String(slotDetail)).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] releaseQuota'); }
 }
 async function createSession(env, accountId) {
   const token = randomToken(32);
@@ -49,7 +49,7 @@ async function createSession(env, accountId) {
   const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
   try {
     await env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now.toISOString()).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] sessionCleanup'); }
   await env.DB.prepare(
     'INSERT INTO sessions (id, token_hash, account_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).bind(randomId('ses'), tokenHash, accountId, now.toISOString(), expires.toISOString(), now.toISOString()).run();
@@ -70,7 +70,7 @@ async function getSessionAccount(request, env) {
       await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
         .bind(nowISO(), row.session_id).run();
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] sessionTouch'); }
   return row;
 }
 async function readJson(request, maxBytes) {
@@ -85,7 +85,7 @@ async function readJson(request, maxBytes) {
       if (done) break;
       total += value.byteLength;
       if (total > limit) {
-        try { await reader.cancel(); } catch (_) {}
+        try { await reader.cancel(); } catch (_) { console.warn('[AuditPro] cancelReader'); }
         return { __bodyTooLarge: true, limit };
       }
       chunks.push(value);

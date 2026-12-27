@@ -44,9 +44,9 @@ export default {
         return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
       }
 
-      const readOnly=['readonly','viewer','read_only'].includes(String(account.role).trim().toLowerCase());
+      const readOnly=readOnlyAccount(account);
       if(readOnly && !['GET','HEAD','OPTIONS'].includes(request.method) &&
-          (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/files/'))){
+          (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/backup/')||path.startsWith('/api/files/'))){
         return jsonResp({code:'READ_ONLY',error:'Tài khoản chỉ được xem dữ liệu.'},403,request,env);
       }
 
@@ -239,8 +239,11 @@ export default {
         if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        if (meta.r2_key) {
+          try { await env.FILES.delete(meta.r2_key); }
+          catch (_) { return jsonResp({code:'BACKUP_DELETE_FAILED',error:'Chưa xác nhận xóa tệp sao lưu. Vui lòng thử lại.'},503,request,env); }
+        }
         await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
-        if (meta.r2_key) { try { await env.FILES.delete(meta.r2_key); } catch (_) {} }
         await writeLog(env, account.id, 'backup_delete', id);
         return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
       }
@@ -268,7 +271,8 @@ export default {
             const isAcctBackup = /^\d+_[0-9a-f]+_accounting_[\w-]+\.json$/i.test(baseName) || k.includes('accounting-pro/');
             if (isAcctBackup && !includeAccounting) { preservedAccounting++; continue; }
             await env.FILES.delete(k);
-            try { await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(k, account.id).run(); } catch (_) {}
+            try { await env.DB.prepare('DELETE FROM cloud_files WHERE key = ? AND account_id = ?').bind(k, account.id).run(); }
+            catch (_) { return jsonResp({code:'PARTIAL_DELETE',error:'Đã xóa dữ liệu một phần. Chưa cập nhật được danh mục tệp Cloud.'},503,request,env); }
             deletedFiles++;
           }
           cursor = listed.truncated ? listed.cursor : undefined;
@@ -504,7 +508,7 @@ export default {
             usage: beforeUsage,
           }, 507, request, env);
         }
-        const _rand = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID().slice(0, 8) : Math.random().toString(16).slice(2, 10);
+        const _rand = crypto.randomUUID().slice(0,8);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
         const inserted=await env.DB.prepare(
@@ -639,14 +643,7 @@ export default {
         // Kiểm tra provider + vision trước rồi mới giữ slot hạn mức để tránh trừ lượt oan.
         const rl = await checkAiRateLimit(env, account.id, 'ai_chat');
         if (!rl.ok) {
-          return new Response(JSON.stringify({ error: rl.msg, code: 'RATE_LIMITED', retry_after: rl.retryAfter }), {
-            status: 429,
-            headers: {
-              ...corsHeaders(request, env),
-              'Content-Type': 'application/json; charset=utf-8',
-              'Retry-After': String(rl.retryAfter || 60),
-            },
-          });
+          return jsonResp({error:rl.msg,code:'RATE_LIMITED',retry_after:rl.retryAfter||60},429,request,env);
         }
         const modelFor = (p) => (hasImages && p.vision_model) ? p.vision_model : p.default_model;
         const ordered = [];
@@ -697,7 +694,7 @@ export default {
           return jsonResp({error:'Hết thời gian xử lý AI. Hãy thử lại với dữ liệu ngắn hơn.',code:'AI_TIMEOUT',tried},504,request,env);
         if(lastErr?.code==='PROVIDER_LIMIT'){
           const retry=lastErr.retryAfter;
-          return new Response(JSON.stringify({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried}),{status:429,headers:{...corsHeaders(request,env),'Content-Type':'application/json','Retry-After':String(retry)}});
+          return jsonResp({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried},429,request,env);
         }
         return jsonResp({
           error: hasImages
@@ -710,6 +707,7 @@ export default {
 
       return jsonResp({ error: 'Endpoint không tồn tại.' }, 404, request, env);
     } catch (err) {
+      if(err?.code==='BOOK_UNREADABLE')return jsonResp({code:err.code,error:'Không đọc được dữ liệu bảo vệ kỳ. Đã dừng thao tác, cần đối chiếu bản sao.'},409,request,env);
       if(err?.code==='STORAGE_QUOTA_95')return jsonResp({error:err.message,code:err.code},507,request,env);
       console.error('Worker API error:', err && err.stack ? err.stack : err);
       return jsonResp({ error: 'Lỗi server nội bộ. Vui lòng thử lại sau.', code: 'INTERNAL_ERROR' }, 500, request, env);

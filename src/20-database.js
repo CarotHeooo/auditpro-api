@@ -112,14 +112,14 @@ async function pruneOldOperationalLogs(env) {
       env.DB.prepare('DELETE FROM login_attempts WHERE attempted_at < ?').bind(loginCutoff),
       env.DB.prepare('DELETE FROM sync_log WHERE created_at < ?').bind(logCutoff),
     ]);
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] dbCleanup'); }
 }
 
 async function writeLog(env, accountId, action, detail) {
   try {
     await env.DB.prepare('INSERT INTO sync_log (account_id, action, detail, created_at) VALUES (?, ?, ?, ?)')
       .bind(String(accountId || 'legacy'), String(action), String(detail || '').slice(0, 500), nowISO()).run();
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] logWrite'); }
 }
 
 // ---------- Cloud Storage Quota, SHA-256 & Dedup (v2.4.21) ----------
@@ -166,7 +166,7 @@ async function computeStorageUsage(env, accountId) {
       else if (r.category === 'docs') docsBytes += sz;
       else evidenceBytes += sz;
     }
-  } catch (_) {}
+  } catch (_) { console.warn('[AuditPro] storageEstimate'); }
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
   for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`]) {
     let cursor;
