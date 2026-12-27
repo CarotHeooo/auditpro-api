@@ -45,14 +45,24 @@ function getCloudAiProviders(env) {
   ];
 }
 
-async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature }) {
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 35000);
+function checkProviderLimit(res){
+  if(res.status!==429)return;
+  const header=res.headers.get('Retry-After');
+  const seconds=Number(header)||Math.ceil((Date.parse(header)-Date.now())/1000)||60;
+  throw Object.assign(Error('AI quá hạn mức'),{code:'PROVIDER_LIMIT',retryAfter:Math.max(1,Math.min(86400,Math.ceil(seconds)))});
+}
+async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {
   const rawImgs = Array.isArray(imagesBase64) ? imagesBase64.slice(0, 4) : [];
   const imgs = rawImgs.filter((url) => typeof url === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url));
   if (rawImgs.length > 0 && imgs.length < rawImgs.length) {
     throw new Error('Ảnh đính kèm không hợp lệ hoặc sai định dạng (chỉ nhận data:image/(png|jpeg|webp|gif);base64,...) — từ chối chạy kiểu text-only.');
   }
+  const ctrl=new AbortController();
+  const cancel=()=>ctrl.abort();
+  const timeout=()=>Object.assign(Error('Hết thời gian chờ AI.'),{code:'AI_TIMEOUT'});
+  if(signal?.aborted||Date.now()>=deadline)throw timeout();
+  signal?.addEventListener('abort',cancel,{once:true});
+  const tid=setTimeout(cancel,deadline-Date.now());
   try {
     if (provider === 'gemini') {
       const key = String(env.GEMINI_API_KEY || '').trim();
@@ -64,7 +74,10 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       const gemModels = Array.from(new Set([model, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'].filter(Boolean)));
       let gemErr = null;
       for (const gm of gemModels) {
+        if(ctrl.signal.aborted||Date.now()>=deadline)throw timeout();
         const gmCtrl = new AbortController();
+        const cancelModel=()=>gmCtrl.abort();
+        ctrl.signal.addEventListener('abort',cancelModel,{once:true});
         const gmTid = setTimeout(() => gmCtrl.abort(), 15000);
         try {
           const gemBase = String(env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com').trim().replace(/\/+$/, '');
@@ -73,7 +86,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
             body: JSON.stringify({ contents: [{ parts }], generationConfig: { temperature, maxOutputTokens: maxTokens } })
           });
-          const data = await res.json().catch(() => ({}));
+          checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
           if (!res.ok) {
             const msg = (data.error && data.error.message) || `Lỗi Gemini ${gm} (${res.status})`;
             gemErr = new Error(msg);
@@ -86,8 +100,10 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
           if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
+          if(err.code==='PROVIDER_LIMIT')throw err;
           gemErr = err;
         } finally {
+          ctrl.signal.removeEventListener('abort',cancelModel);
           clearTimeout(gmTid);
         }
       }
@@ -106,7 +122,8 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
         headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify({ model, max_tokens: maxTokens, temperature, system: system || '', messages: [{ role: 'user', content }] })
       });
-      const data = await res.json().catch(() => ({}));
+      checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
       if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
           return (data.content || []).map((c) => c.text || '').join('\n');
@@ -131,14 +148,16 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.key}` },
       body: JSON.stringify({ model, temperature, max_tokens: maxTokens, messages })
     });
-    const data = await res.json().catch(() => ({}));
+    checkProviderLimit(res);
+      const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
     if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
           return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
   } catch (err) {
-    if (err && err.name === 'AbortError') throw new Error(`Quá thời gian chờ AI (${provider}, 35s).`);
+    if(ctrl.signal.aborted||err?.name==='AbortError')throw timeout();
     throw err;
   } finally {
+    signal?.removeEventListener('abort',cancel);
     clearTimeout(tid);
   }
 }

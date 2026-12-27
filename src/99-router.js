@@ -245,6 +245,7 @@ export default {
         return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
       }
       if (request.method === 'DELETE' && path === '/api/cloud-data') {
+        if((await lockedBooks(env.DB,account.id)).length)return jsonResp({code:'PERIOD_LOCKED',error:'Còn kỳ đã khóa. Không thể xóa toàn bộ dữ liệu Cloud.'},409,request,env);
         const includeAccounting = url.searchParams.get('includeAccounting') === '1';
         const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
         await env.DB.prepare('DELETE FROM records WHERE account_id = ?').bind(account.id).run();
@@ -307,6 +308,9 @@ export default {
           }
           const key=JSON.stringify([it.store,String(it.id)]);
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
+          const revisionAllowed=await checkLockRevision(env.DB,account,it);
+          if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kỳ khóa phải có dạng YYYY-MM.'},400,request,env);
+          if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Phải mở khóa kỳ có lý do trước khi thay đổi trạng thái khóa.'},409,request,env);
           keys.add(key);
         }
         // Never issue the same revision twice, including two writes in one millisecond.
@@ -503,8 +507,11 @@ export default {
         const force = url.searchParams.get('force') === '1';
         const reason = String(url.searchParams.get('reason') || '').trim().slice(0, 180);
         const meta = await env.DB.prepare(
-          'SELECT size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
+          'SELECT sha256, size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
         ).bind(key, account.id).first();
+        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256)){
+          return jsonResp({code:'PERIOD_LOCKED',error:'Tệp thuộc kỳ đã khóa hoặc chưa xác định được kỳ khi đang có sổ khóa. Kiểm tra liên kết chứng từ.'},409,request,env);
+        }
         if (meta && (Number(meta.ref_count) || 1) > 1 && !force) {
           const remaining = Number(meta.ref_count) - 1;
           await env.DB.prepare(
@@ -608,10 +615,13 @@ export default {
         });
         const tried = [];
         let lastErr = null;
+        const budget=Math.min(35000,Math.max(1000,Number(body.timeoutMs)||35000));
+        const deadline=Date.now()+budget;
         for (const c of ordered) {
+          if(Date.now()>=deadline||request.signal.aborted)break;
           try {
             const aiOut = await callCloudAiProvider(env, {
-              provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature
+              provider: c.provider, model: c.model, system, userText, imagesBase64, maxTokens, temperature, deadline, signal:request.signal
             });
             const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
             const actualModel = (aiOut && typeof aiOut === 'object' && aiOut.actualModel) ? aiOut.actualModel : c.model;
@@ -630,11 +640,17 @@ export default {
             }, 200, request, env);
           } catch (err) {
             lastErr = err;
-            console.error(`AI provider ${c.provider} error:`, err && err.stack ? err.stack : err);
+            console.warn('AI provider',c.provider,err.code||'PROVIDER_ERROR');
             tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
           }
         }
         await releaseAiRateLimitSlot(env, account.id, rl.action || 'ai_chat', rl.slotDetail);
+        if(Date.now()>=deadline||request.signal.aborted||lastErr?.code==='AI_TIMEOUT')
+          return jsonResp({error:'Hết thời gian xử lý AI. Hãy thử lại với dữ liệu ngắn hơn.',code:'AI_TIMEOUT',tried},504,request,env);
+        if(lastErr?.code==='PROVIDER_LIMIT'){
+          const retry=lastErr.retryAfter;
+          return new Response(JSON.stringify({code:'PROVIDER_LIMIT',error:'Nhà cung cấp AI đang giới hạn lượt gọi.',retry_after:retry,tried}),{status:429,headers:{...corsHeaders(request,env),'Content-Type':'application/json','Retry-After':String(retry)}});
+        }
         return jsonResp({
           error: hasImages
             ? ('OCR quá tải/không đọc được ảnh lúc này: ' + ((lastErr && lastErr.message) || 'mọi nhà cung cấp vision đều không phản hồi') + '. App KHÔNG chuyển sang AI text-only vì AI đó không nhìn thấy chứng từ; hãy thử lại sau ít phút hoặc nhập tay.')

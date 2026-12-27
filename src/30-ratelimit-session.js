@@ -23,13 +23,14 @@ async function checkAiRateLimit(env, accountId, actionName) {
     ).run();
     const changed = Number((ins && ins.meta && ins.meta.changes) || 0);
     if (changed > 0) return { ok: true, slotDetail, action: act };
-    const rMin = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM sync_log WHERE account_id = ? AND action IN ('ai_chat','telegram_ai') AND created_at >= ?"
-    ).bind(accId, minSince).first();
-    if (Number((rMin && rMin.c) || 0) >= AI_RATE_LIMIT_PER_MIN) {
-      return { ok: false, retryAfter: 60, msg: `Bạn đã gọi AI quá ${AI_RATE_LIMIT_PER_MIN} lần/phút. Vui lòng chờ khoảng 1 phút rồi thử lại.` };
-    }
-    return { ok: false, retryAfter: 3600, msg: `Tài khoản đã đạt hạn mức ${AI_RATE_LIMIT_PER_DAY} lượt AI/24 giờ để bảo vệ quota.` };
+    // Window is rolling. Use the event that must expire, even when both limits apply.
+    const rows=(await env.DB.prepare(
+      "SELECT created_at FROM sync_log WHERE account_id=? AND action IN ('ai_chat','telegram_ai') AND created_at>=? ORDER BY created_at DESC LIMIT ?"
+    ).bind(accId,daySince,AI_RATE_LIMIT_PER_DAY).all()).results;
+    const wait=(count,ms)=>rows.length<count?0:Math.max(0,Math.ceil((Date.parse(rows[count-1].created_at)+ms-nowMs+1)/1000));
+    const minute=wait(AI_RATE_LIMIT_PER_MIN,60000),day=wait(AI_RATE_LIMIT_PER_DAY,86400000);
+    const retryAfter=Math.max(1,minute,day);
+    return {ok:false,retryAfter,msg:'Đã đạt hạn mức AI '+(day?'24 giờ':'theo phút')+'. Thử lại sau '+retryAfter+' giây.'};
   } catch (_) {
     return { ok: false, retryAfter: 30, msg: 'Không kiểm tra được hạn mức AI lúc này. Vui lòng thử lại sau.' };
   }

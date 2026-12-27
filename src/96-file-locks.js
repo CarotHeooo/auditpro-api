@@ -1,0 +1,75 @@
+// Periods come from the account's persisted D1 books, never from DELETE parameters.
+function periodBooks(row) {
+  const data=JSON.parse(row.data);
+  if(row.id==='accounting_state_v1')return Object.entries(data.states||{default:data.state||data});
+  return [[row.id.slice('accounting_state_ws_'.length),data.state||data]];
+}
+function lockedMonths(book) {
+  const months=new Set();
+  for(const item of book.lockedPeriods??[]){
+    const period=typeof item==='string'?item:item?.period;
+    if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(period))throw Error('Invalid period lock');
+    months.add(period);
+  }
+  return months;
+}
+async function lockedBooks(db,id){
+  const rows=(await db.prepare("SELECT id,data FROM records WHERE account_id=? AND deleted=0 AND store='app_state' AND (id='accounting_state_v1' OR substr(id,1,20)='accounting_state_ws_')").bind(id).all()).results;
+  const books=[];
+  for(const row of rows)for(const [ws,state] of periodBooks(row)){
+    const months=lockedMonths(state);
+    if(months.size)books.push({ws,state,months});
+  }
+  return books;
+}
+// A stale sync, tombstone or partial backup must not silently remove a lock.
+async function checkLockRevision(db,account,it){
+  if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
+  const row=await db.prepare("SELECT id,data FROM records WHERE account_id=? AND store='app_state' AND id=? AND deleted=0").bind(account.id,String(it.id)).first();
+  const next=new Map(it.deleted?[]:periodBooks({id:String(it.id),data:JSON.stringify(it.data||{})}));
+  try { for(const state of next.values())lockedMonths(state); } catch { return null; }
+  if(!row)return true;
+  for(const [ws,prev] of periodBooks(row)){
+    const fresh=next.get(ws);
+    for(const period of lockedMonths(prev)){
+      if(!fresh)return false;
+      if(lockedMonths(fresh).has(period))continue;
+      const priorIds=new Set((prev.logs||[]).map(l=>l.id));
+      if(['readonly','viewer','read_only'].includes(account.role)||!fresh.logs?.some(l=>
+        l.id&&!priorIds.has(l.id)&&l.action==='Mở khóa kỳ kế toán'&&
+        l.detail?.startsWith('Đã mở khóa kỳ '+period+' bởi ')&&/• Lý do:\s*\S/.test(l.detail)))return false;
+    }
+  }
+  return true;
+}
+async function protectedEvidence(db,accountId,key,sha){
+  const books=await lockedBooks(db,accountId);
+  if(!books.length)return false;
+  const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
+    typeof v==='object'?refs(v):v===key||Boolean(sha&&v===sha));
+  const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
+    x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(d=>String(d).slice(0,7)).filter(d=>/^\d{4}-(0[1-9]|1[0-2])$/.test(d));
+  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
+  const queue=raw?JSON.parse(raw.data).queue:null;
+  const scans=(queue?.records||queue?.docs||queue||[]).filter(refs);
+  const docs=(await db.prepare("SELECT data FROM records WHERE account_id=? AND store='documents' AND (instr(data,?)>0 OR (?<>'' AND instr(data,?)>0))").bind(accountId,key,sha||'',sha||'').all()).results.map(r=>JSON.parse(r.data)).filter(refs);
+  let identified=false;
+  for(const {ws,state,months} of books){
+    const applies=r=>!(r.profileId||r.workspaceId)||(r.profileId||r.workspaceId)===ws;
+    const matches=[...scans,...docs].filter(applies);
+    const ids=new Set(matches.map(r=>r.id).filter(Boolean));
+    const linked=r=>refs(r)||ids.has(r.documentId)||ids.has(String(r.sourceRef||'').replace(/^smartscan:/,''));
+    const vouchers=(state.vouchers||[]).filter(linked);
+    const voucherIds=new Set(vouchers.map(v=>v.id).filter(Boolean));
+    const journals=(state.journalEntries||[]).filter(j=>linked(j)||voucherIds.has(j.voucherId));
+    for(const row of [...matches,...vouchers,...journals]){
+      identified=true;
+      const periods=dates(row);
+      if(!periods.length||periods.some(m=>months.has(m)))return true;
+    }
+    if(refs(state)&&!vouchers.length&&!journals.length)return true;
+  }
+  // Unclassified legacy objects may predate period metadata. Require an identifiable
+  // source before physical deletion while the account has a locked book.
+  return !identified&&![...docs,...scans].some(r=>r.profileId||r.workspaceId);
+}

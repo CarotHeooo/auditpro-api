@@ -318,10 +318,12 @@ async function aiScreen(env, account, question) {
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;
+  const deadline=Date.now()+35000;
   for (const p of providers) {
+    if(Date.now()>=deadline)break;
     try {
       const aiOut = await callCloudAiProvider(env, {
-        provider: p.provider, model: p.default_model, system, userText,
+        provider: p.provider, model: p.default_model, system, userText, deadline,
         imagesBase64: [], maxTokens: 1200, temperature: 0.2,
       });
       const text = (aiOut && typeof aiOut === 'object') ? aiOut.text : aiOut;
