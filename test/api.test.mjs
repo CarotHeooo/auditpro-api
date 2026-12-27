@@ -460,3 +460,51 @@ test('Official metadata only, session required, reject unrelated content and cac
    assert.ok(r.data.rows[0].fingerprint);
  }
 });
+
+test('Smart Scan malformed queue preserves evidence, legacy arrays still work',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const file=await h.call('POST','/api/files/upload',{token,body:{name:'scan.txt',contentType:'text/plain',base64:btoa('proof')}});
+ const key=file.data.key,path='/api/files/'+encodeURIComponent(key);
+ const items=[{id:'accounting_state_ws_A',store:'app_state',data:{state:{lockedPeriods:['2026-12']}}},
+   {id:'smart_scan_queue_v1',store:'app_state',data:{queue:{}}}];
+ assert.equal((await h.call('POST','/api/sync/push',{token,body:{items}})).status,200);
+ const set=data=>h.DB._db.prepare("UPDATE records SET data=? WHERE account_id=? AND id='smart_scan_queue_v1'").run(data,user.id);
+ const scan={profileId:'A',docDate:'2026-12-01',originalR2:{key}};
+ const open={...scan,docDate:'2026-11-01'};
+ for(const queue of [{},{records:{}},{docs:'bad'},'bad',null,[scan],{docs:[scan]},{records:[scan]},{records:[open],docs:[scan]}]){
+   set(JSON.stringify({queue}));
+   const result=await h.call('DELETE',path+'?force=1',{token});
+   assert.equal(result.status,409,JSON.stringify({queue,status:result.status}));
+   assert.equal((await h.call('GET',path,{token})).status,200);
+ }
+ set('{');
+ assert.equal((await h.call('DELETE',path,{token})).status,409);
+ assert.equal(h.DB._db.prepare('SELECT ref_count FROM cloud_files WHERE key=?').get(key).ref_count,1);
+ set(JSON.stringify({queue:{docs:[open]}}));
+ assert.equal((await h.call('DELETE',path,{token})).status,200);
+ assert.equal((await h.call('GET',path,{token})).status,404);
+});
+
+test('Legal watch retries partial failure after 60 s, caches success 6 h and coalesces bursts',async t=>{
+ const isolated=(await import('../worker.js?legal-retry')).default;
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const now=Date.now,original=globalThis.fetch;
+ let clock=now(),calls=0;
+ t.after(()=>{Date.now=now;globalThis.fetch=original;});
+ Date.now=()=>clock;
+ const load=async()=>{const res=await isolated.fetch(new Request('https://api.test/api/legal/watch',{headers:{Authorization:'Bearer '+token}}),h.env,{});assert.equal(res.status,200);return res.json();};
+ globalThis.fetch=async url=>{
+   calls++;
+   if(calls<=3&&url.includes('214209'))throw Error('timeout');
+   if(calls<=3&&url.includes('congbao'))return new Response('',{status:503});
+   const code=url.includes('214310')?'174/2025/NĐ-CP':url.includes('214209')?'204/2025/QH15':'99/2025/TT-BTC';
+   return new Response('<title>'+code+'</title>Ngày có hiệu lực 01-07-2025',{headers:{'Content-Type':'text/html'}});
+ };
+ assert.deepEqual((await load()).rows.map(x=>x.read),[true,false,false]);
+ clock+=59999;await load();assert.equal(calls,3);
+ clock++;
+ const all=await Promise.all(Array.from({length:12},load));
+ assert.equal(calls,6);assert.ok(all.every(r=>r.rows.every(x=>x.read)));
+ clock+=21599999;await load();assert.equal(calls,6);
+ clock++;await load();assert.equal(calls,9);
+});
