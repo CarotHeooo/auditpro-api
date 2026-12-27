@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.23 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.24 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.23';
+const VERSION = '2.4.24';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -731,12 +731,20 @@ async function overviewScreen(env, account) {
   const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
   const last = await env.DB.prepare(
     'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+  const s=await loadAccountingSnapshot(env,account);
+  const ledger = s ? [
+    '📒 <b>Kế toán trên Cloud</b> · '+esc(s.wsName)+' · '+esc(s.periodLabel),
+    'Đồng bộ: '+esc(formatDateTimeVN(s.updatedAt)),
+    'Chứng từ: '+s.voucherCount+' · Bút toán đã ghi: '+s.entryCount,
+    ...(s.entryCount ? ['Doanh thu: '+fmtVndTg(s.revenue),'Chi phí: '+fmtVndTg(s.expenses),'Lợi nhuận: '+fmtVndTg(s.profit)]
+      : ['Chưa có bút toán đã ghi trong kỳ.'])
+  ] : ['📒 Chưa có sổ kế toán đồng bộ. Chọn “Lưu trên Cloud” trong ứng dụng.'];
   return {
     text: ['📊 <b>Tổng quan AuditPro</b>', `Tài khoản: <b>@${esc(account.username)}</b>`,
       `🗂 Cuộc kiểm toán: <b>${counts.audits || 0}</b>`, `⚠️ Phát hiện: <b>${counts.findings || 0}</b>`,
-      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Tổng bản ghi: <b>${total}</b>`,
+      `📁 Tài liệu: <b>${counts.documents || 0}</b>`, `🧾 Bản ghi ngoài sổ kế toán: <b>${total}</b>`,
       `💾 Backup: <b>${b ? b.c : 0}</b> bản`,
-      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.'].join('\n'),
+      last ? `Backup cuối: <code>${esc(last.id)}</code>\n${esc(formatDateTimeVN(last.created_at))}` : 'Chưa có backup nào.', '', ...ledger, 'Tệp R2 lưu riêng, không tự ghi sổ.'].join('\n'),
     keyboard: { inline_keyboard: [
       [btn('🗂 Cuộc kiểm toán', 'audits'), btn('⚠️ Phát hiện', 'findings')],
       [btn('💾 Sao lưu', 'backups'), btn('🔄 Nhật ký', 'logs')], menuRow()] },
@@ -1036,7 +1044,7 @@ async function loadAccountingSnapshot(env, account) {
   const periodLabel = String(st.periodLabel || (pStart ? pStart.slice(0, 7) : 'Hiện tại'));
   const regime = String(st.regime || 'TT99_2025');
   const vouchers = Array.isArray(st.vouchers) ? st.vouchers.filter((v) => v && !v.voided) : [];
-  const entries = Array.isArray(st.journalEntries) ? st.journalEntries.filter((e) => e && !e.voided && e.status !== 'void' && e.status !== 'draft') : [];
+  const entries = Array.isArray(st.journalEntries) ? st.journalEntries.filter((e) => e && !e.voided && (!e.status || e.status === 'posted')) : [];
 
   const inPeriod = (d) => (!pStart || !pEnd || !isIsoDateTg(d) || (d >= pStart && d <= pEnd));
   const seenInv = new Set();
@@ -1125,15 +1133,15 @@ async function loadAccountingSnapshot(env, account) {
   entries.forEach((e) => {
     if (!inPeriod(e.date)) return;
     const lines = Array.isArray(e.lines) ? e.lines : [];
+    const closing = e.isClosing===true || lines.some(ln=>String(ln?.account||'').startsWith('911'));
     let dSum = 0, cSum = 0;
     lines.forEach((ln) => {
       const acc = String((ln && ln.account) || '').trim();
       const d = Number((ln && ln.debit) || 0) || 0;
       const c = Number((ln && ln.credit) || 0) || 0;
       dSum += d; cSum += c;
-      if (!e.isClosing) {
-        if (acc.startsWith('511') || acc.startsWith('515') || acc.startsWith('711')) revenue += (c - d);
-        if (acc.startsWith('521')) revenue -= (d - c);
+      if (!closing) {
+        if (acc.startsWith('5') || acc.startsWith('7')) revenue += (c - d);
         if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
       }
     });
@@ -1174,8 +1182,8 @@ async function loadAccountingSnapshot(env, account) {
   return {
     wsName, regime, periodLabel,
     updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
-    voucherCount: vouchers.length,
-    entryCount: entries.length,
+    voucherCount: vouchers.filter(v=>inPeriod(v.docDate)).length,
+    entryCount: entries.filter(e=>inPeriod(e.date)).length,
     revenue: Math.round(revenue),
     expenses: Math.round(expenses),
     profit: Math.round(revenue - expenses),
@@ -1201,7 +1209,7 @@ async function accountingSummaryScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
   if (!s) {
     return {
-      text: '📒 <b>Kế toán — Chưa có dữ liệu đồng bộ</b>\n\nTrên web AuditPro, mở tab <b>Kế Toán</b> rồi bấm <b>Admin ▾ → Lưu Cloud</b> để đồng bộ sổ sách lên Cloudflare. Sau đó bấm lại nút này hoặc gõ <code>/ketoan</code>.',
+      text: '📒 <b>Kế toán — Chưa có dữ liệu đồng bộ</b>\n\nTrên web AuditPro, mở tab <b>Kế Toán</b> rồi bấm <b>Lưu trên Cloud</b> để đồng bộ sổ sách lên Cloudflare. Sau đó bấm lại nút này hoặc gõ <code>/ketoan</code>.',
       keyboard: { inline_keyboard: [menuRow()] },
     };
   }
@@ -1219,6 +1227,8 @@ async function accountingSummaryScreen(env, account) {
       ? `→ Phải nộp GTGT: <b>${fmtVndTg(s.vatPayable)}</b>`
       : `→ Còn được khấu trừ GTGT: <b>${fmtVndTg(s.vatCredit)}</b>`,
   ];
+  if (!s.entryCount) lines.splice(4,3,'Chưa có bút toán đã ghi trong kỳ. Chưa đủ dữ liệu tính kết quả kinh doanh.');
+  if (!s.entryCount && !s.voucherCount) return {text:lines.slice(0,5).join('\n'),keyboard:accKeyboard()};
   if (s.cashRiskCount || s.dupCount || s.unbalancedCount) {
     lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ ≥5tr TM • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
   } else {
@@ -1765,7 +1775,12 @@ async function handleAdminUsers(request, env, account, path) {
     const body = await readJson(request) || {};
     const displayName = body.display_name === undefined
       ? target.display_name : String(body.display_name || '').trim().slice(0, 80);
-    const disabled = body.disabled === undefined ? Boolean(target.disabled) : Boolean(body.disabled);
+    let disabled = Boolean(target.disabled);
+    if (body.disabled !== undefined) {
+      if ([true,1,'true'].includes(body.disabled)) disabled = true;
+      else if ([false,0,'false'].includes(body.disabled)) disabled = false;
+      else return jsonResp({error:'disabled chỉ nhận true, false, "true", "false", 1 hoặc 0.'},400,request,env);
+    }
     const role = body.role === undefined ? target.role : String(body.role || '').trim().toLowerCase();
     if (role !== 'admin' && role !== 'user') {
       return jsonResp({ error: 'Vai trò không hợp lệ (chỉ chấp nhận "user" hoặc "admin").' }, 400, request, env);
@@ -1968,13 +1983,13 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
             if (/location is not supported/i.test(msg)) break;
             continue;
           }
-          if (data.candidates?.[0]?.finishReason === "MAX_TOKENS") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+          if (data.candidates?.[0]?.finishReason === "MAX_TOKENS") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
           const outParts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
           const txt = outParts.filter((x) => x && !x.thought && x.text).map((x) => x.text).join('\n').trim();
           if (txt) return { text: txt, actualModel: gm, fallbackUsed: gm !== model };
           gemErr = new Error(`Gemini ${gm} trả về rỗng`);
         } catch (err) {
-          if(err.code==='PROVIDER_LIMIT')throw err;
+          if(err.code==='PROVIDER_LIMIT'||err.code==='MAX_TOKENS')throw err;
           gemErr = err;
         } finally {
           ctrl.signal.removeEventListener('abort',cancelModel);
@@ -1999,7 +2014,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
       checkProviderLimit(res);
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
       if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi Anthropic (${res.status})`);
-      if (data.stop_reason === "max_tokens") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+      if (data.stop_reason === "max_tokens") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
     return { text: (data.content || []).map((c) => c.text || '').join('\n'), actualModel: model, fallbackUsed: false };
     }
     const map = {
@@ -2025,7 +2040,7 @@ async function callCloudAiProvider(env, { provider, model, system, userText, ima
     checkProviderLimit(res);
       const data = await res.json().catch(e=>{if(e.name==='AbortError')throw e;return {};});
     if (!res.ok) throw new Error((data.error && data.error.message) || `Lỗi ${provider} (${res.status})`);
-    if (data.choices?.[0]?.finish_reason === "length") throw new Error("AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu.");
+    if (data.choices?.[0]?.finish_reason === "length") throw Object.assign(Error('MAX_TOKENS'),{code:'MAX_TOKENS'});
     return { text: (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '', actualModel: model, fallbackUsed: false };
   } catch (err) {
     if(ctrl.signal.aborted||err?.name==='AbortError')throw timeout();
@@ -2127,7 +2142,7 @@ async function protectedEvidence(db,accountId,key,sha){
   };
   const dates=x=>[x.period,x.periodLabel,x.docDate,x.postDate,x.postingDate,x.date,x.doc_date,x.document_date,
     x.fields?.docDate?.userValue,x.fields?.docDate?.value].filter(Boolean).map(evidenceMonth);
-  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1'").bind(accountId).first();
+  const raw=await db.prepare("SELECT data FROM records WHERE account_id=? AND store='app_state' AND id='smart_scan_queue_v1' AND deleted=0").bind(accountId).first();
   const scans=[];
   if(raw){
     // Unknown queue formats cannot rule out links to locked evidence.
@@ -2391,7 +2406,7 @@ export default {
           });
           if (data && data.ok) sent++;
         }
-        return jsonResp({ ok: sent > 0, sent }, sent ? 200 : 502, request, env);
+        return jsonResp(sent ? {ok:true,sent} : {ok:false,sent:0,error:'Bot chưa gửi được báo cáo. Kiểm tra kết nối và quyền nhắn tin Telegram.'},sent?200:502,request,env);
       }
       if (request.method === 'POST' && path === '/api/telegram/set-webhook') {
         if (account.role !== 'admin') return jsonResp({ error: 'Chỉ admin mới cài webhook.' }, 403, request, env);
@@ -2629,10 +2644,14 @@ export default {
       if (request.method === 'GET' && path === '/api/files') {
         const listed = await env.FILES.list({ prefix: `evidence/${account.id}/`, limit: 200, cursor:url.searchParams.get('cursor')||undefined });
         const metaRows = new Map();
-        try {
-          const mr = await env.DB.prepare('SELECT key, sha256, category, ref_count FROM cloud_files WHERE account_id = ?').bind(account.id).all();
-          for (const r of (mr.results || [])) metaRows.set(String(r.key), r);
-        } catch (_) {}
+        const keys = (listed.objects || []).map(o=>o.key);
+        // D1 limits bound parameters per query. Only read the current R2 page.
+        for(let i=0;i<keys.length;i+=90){
+          const part=keys.slice(i,i+90);
+          const mr=await env.DB.prepare(`SELECT key, sha256, category, ref_count FROM cloud_files
+            WHERE account_id=? AND key IN (${part.map(()=>'?').join(',')})`).bind(account.id,...part).all();
+          for (const r of mr.results) metaRows.set(String(r.key), r);
+        }
         const files = (listed && Array.isArray(listed.objects) ? listed.objects : []).map((o) => {
           const m = metaRows.get(String(o.key));
           return {
@@ -2722,7 +2741,7 @@ export default {
           }
         } else {
           await notifyAccount(ctx, env, account.id,
-            `📎 <b>File bằng chứng</b>\nTài khoản: @${esc(account.username)}\n<code>${esc(key)}</code>\n${bin.length} bytes`);
+            `📎 <b>Đã lưu tệp trên R2</b>\nTài khoản: @${esc(account.username)}\n${esc(check.ext.slice(1).toUpperCase())} · ${bin.length} byte\nTải tệp không tự ghi sổ. Để gửi số liệu trên máy, chọn “Gửi báo cáo Telegram” trong ứng dụng.`);
         }
         return jsonResp({ ok: true, key, size: bin.length, sha256, category: cat, deduplicated: false, ref_count: 1, usage }, 201, request, env);
       }
@@ -2876,6 +2895,10 @@ export default {
               tried: [...tried, { provider: c.provider, model: actualModel, ok: true }]
             }, 200, request, env);
           } catch (err) {
+            if(err.code==='MAX_TOKENS'){
+              await releaseAiRateLimitSlot(env,account.id,rl.action||'ai_chat',rl.slotDetail);
+              return jsonResp({ok:false,code:'MAX_TOKENS',error:'Phản hồi AI bị cắt do giới hạn token. Hãy chia nhỏ dữ liệu hoặc yêu cầu trả lời ngắn hơn.'},422,request,env);
+            }
             lastErr = err;
             console.warn('AI provider',c.provider,err.code||'PROVIDER_ERROR');
             tried.push({ provider: c.provider, ok: false, code: 'PROVIDER_ERROR', error: 'Nhà cung cấp AI không phản hồi hoặc từ chối yêu cầu.' });
