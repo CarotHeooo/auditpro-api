@@ -238,6 +238,7 @@ test('AI rate-limit 15/phút và 120/24 giờ (tính chung ai_chat và telegram_
   const rDay = await h.call('POST', '/api/ai/chat', { token, body: { userText: 'test limit day' } });
   assert.equal(rDay.status, 429);
   assert.equal(rDay.data.code, 'RATE_LIMITED');
+  assert.ok(rDay.data.retry_after>85790 && rDay.data.retry_after<=85801);assert.equal(Number(rDay.headers.get('retry-after')),rDay.data.retry_after);
 });
 
 test('OCR từ chối ảnh sai định dạng trước khi gọi text-only', async () => {
@@ -375,4 +376,67 @@ test('Shared quota applies to backups and evidence across tenants, including pag
  const b=await backup();assert.equal(b.status,201);
  const check=await h.call('GET','/api/backup/'+b.data.id,{token});
  assert.equal(check.data.checksum_sha256,b.data.checksum_sha256);
+});
+
+test('D1 period lock guards linked files, dedup and bulk delete even without client hints', async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const upload=text=>h.call('POST','/api/files/upload',{token,body:{name:'ct.txt',contentType:'text/plain',base64:btoa(text)}});
+ const a=await upload('invoice'),b=await upload('open'),c=await upload('unclassified');
+ assert.equal(a.status,201);await upload('invoice');
+ const key=a.data.key;
+ const file=(k,s='')=>h.call('DELETE','/api/files/'+encodeURIComponent(k)+s,{token});
+ const id='accounting_state_ws_A',state={lockedPeriods:[{period:'2026-12'}],vouchers:[{id:'v',docDate:'2026-12-02',sourceRef:'smartscan:scan'},{id:'open',docDate:'2026-11-02',r2_key:b.data.key}]};
+ const push=items=>h.call('POST','/api/sync/push',{token,body:{items}});
+ const record={store:'app_state',id,data:{state,workspaceId:'A'}};
+ assert.equal((await push([{...record,data:{state:{lockedPeriods:["2026-13"]}}}])).status,400);
+ const queue={records:[{profileId:'A',id:'scan',originalR2:{key},fields:{docDate:{value:'2026-11-30'}}}]};
+ assert.equal((await push([record,{store:'app_state',id:'smart_scan_queue_v1',data:{queue}}])).status,200);
+ for(const q of ['','?periodLocked=0','?force=1','?force=1&periodLocked=0']){
+   const result=await file(key,q);assert.equal(result.status,409);assert.equal(result.data.code,'PERIOD_LOCKED');
+ }
+ assert.equal(h.DB._db.prepare('SELECT ref_count FROM cloud_files WHERE key=?').get(key).ref_count,2);
+ assert.equal((await file(b.data.key)).status,200);
+ assert.equal((await file(c.data.key)).status,409);
+ assert.equal((await h.call('DELETE','/api/cloud-data?includeAccounting=1',{token})).status,409);
+ assert.equal((await h.call('GET','/api/files/'+encodeURIComponent(key),{token})).status,200);
+ record.base_updated_at=h.DB._db.prepare('SELECT updated_at FROM records WHERE account_id=? AND id=?').get(user.id,id).updated_at;
+ assert.equal((await push([{...record,deleted:true}])).status,409);
+ state.lockedPeriods=[];
+ assert.equal((await push([record])).status,409);
+ state.logs=[{id:'new',action:'Mở khóa kỳ kế toán',detail:'Đã mở khóa kỳ 2026-12 bởi admin • Lý do: Đối chiếu'}];
+ assert.equal((await push([record])).status,200);
+ assert.equal((await file(key)).data.remaining_refs,1);
+});
+test('legacy aggregate and matching hash protect the scan even without an R2 key',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const f=await h.call('POST','/api/files/upload',{token,body:{name:'r.txt',contentType:'text/plain',base64:btoa('hello')}});
+ const items=[{store:'app_state',id:'accounting_state_v1',data:{states:{C:{lockedPeriods:[{period:'2026-10'}]}}}},
+ {store:'app_state',id:'smart_scan_queue_v1',data:{queue:{records:[{profileId:'C',fileHash:f.data.sha256,fields:{docDate:{value:'2026-10-04'}}}]}}}];
+ assert.equal((await h.call('POST','/api/sync/push',{token,body:{items}})).status,200);
+ assert.equal((await h.call('DELETE','/api/files/'+encodeURIComponent(f.data.key),{token})).status,409);
+});
+test('Gemini retries share a deadline, abort upstream, release quota, and respect HTTP 429',async t=>{
+ const h=createHarness({GEMINI_API_KEY:'dummy'}),{token}=await h.bootstrapAndLogin();
+ const call=()=>h.call('POST','/api/ai/chat',{token,body:{userText:'Test',timeoutMs:1000}});
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ let calls=0,aborted=false;
+ globalThis.fetch=async(_,opts)=>{calls++;return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>{aborted=true;reject(new DOMException('timeout','AbortError'));}));};
+ const start=Date.now(),res=await call();
+ assert.equal(res.status,504);assert.equal(aborted,true);assert.ok(Date.now()-start<3000);assert.equal(calls,1);
+ globalThis.fetch=async()=>{calls++;return new Response('{}',{status:429,headers:{'Retry-After':'42'}})};
+ const limited=await call();assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'42');assert.equal(calls,2);
+ assert.equal(h.DB._db.prepare("SELECT count(*) c FROM sync_log WHERE action='ai_chat'").get().c,0);
+ globalThis.fetch=async()=>Response.json({candidates:[{content:{parts:[{text:'OK'}]}}]});
+ assert.equal((await call()).data.text,'OK');
+ assert.equal(h.DB._db.prepare("SELECT count(*) c FROM sync_log WHERE action='ai_chat'").get().c,1);
+});
+test('17 concurrent AI requests reserve exactly 15 minute slots',async t=>{
+ const h=createHarness({GEMINI_API_KEY:'dummy'}),{token}=await h.bootstrapAndLogin();
+ const old=globalThis.fetch;t.after(()=>globalThis.fetch=old);
+ let calls=0;
+ globalThis.fetch=async()=>{calls++;return Response.json({candidates:[{content:{parts:[{text:'OK'}]}}]});};
+ const results=await Promise.all(Array.from({length:17},()=>h.call('POST','/api/ai/chat',{token,body:{userText:'Test'}})));
+ assert.equal(calls,15);
+ assert.equal(results.filter(r=>r.status===200).length,15);
+ assert.equal(results.filter(r=>r.status===429&&r.data.retry_after>0&&r.data.retry_after<=61).length,2);
 });
