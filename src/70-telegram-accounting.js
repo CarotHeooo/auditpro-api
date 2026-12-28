@@ -32,12 +32,36 @@ async function loadAccountingSnapshot(env, account) {
 
   const inPeriod = d => isIsoDateTg(d) && (!pStart || d>=pStart) && (!pEnd || d<=pEnd);
   function vatPaymentKind(method) {
-    const s = String(method || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
-    if(/^(?:thanh toan\s+)?khong dung tien mat[.]?$/.test(s))return 'noncash';
-    if (/\b(chua|khong|not|unpaid)\b/.test(s)) return 'pending';
-    const bank = /^(?:tk\s*)?112\d*$|chuyen\s*khoan|ngan\s*hang|\bbank\b|\bck\b/.test(s);
-    const cash = /^(?:tk\s*)?111\d*$|\btm\b|tien\s*mat|\bcash\b/.test(s);
+    if (typeof method !== 'string' && !Number.isSafeInteger(method)) return 'pending';
+    const s = String(method).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/g,'d').trim().replace(/\s+/g,' ');
+    if (/^(?:thanh toan )?khong dung tien mat[.]?$/.test(s)) return 'noncash';
+    if (/\b(chua|khong|not|unpaid|pending|failed|cho|huy|loi|that bai|du kien|tu choi|se|tra sau|tra cham)\b/.test(s)) return 'pending';
+    const bank = /\b(?:tk\s*)?112\d*\b|\bchuyen\s*khoan\b|\bngan\s*hang\b|\bbank\b|\bck\b/.test(s);
+    const cash = /\b(?:tk\s*)?111\d*\b|\btm\b|\btien\s*mat\b|\bcash\b/.test(s);
     return bank === cash ? 'pending' : bank ? 'bank' : 'cash';
+  }
+
+  // Canonical stored values only. Localized numbers are parsed at import.
+  function vatDataError(v) {
+    const present=x=>x!=null && x!=='';
+    const numeric=x=>typeof x==='number'||(typeof x==='string' && /^\d+(?:\.\d+)?$/.test(x.trim()));
+    const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
+    if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
+    if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
+    if (present(v.vatRate)&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
+    if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
+    const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
+    if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
+    if (present(v.amountExVat)) {
+      const excluded=flags[0]===false;
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*Number(v.vatRate||0)/100));
+      const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
+      if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
+        return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
+      if (!reason && net>amt) return 'Tiền hàng vượt tổng chứng từ.';
+    }
+    return '';
   }
 
   function periodVat(rows) {
@@ -56,7 +80,7 @@ async function loadAccountingSnapshot(env, account) {
     rows.forEach((v) => {
       const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
       const amt = Number(v.amount);
-      if (!Number.isFinite(r) || r < 0 || r > 100 || !Number.isFinite(amt) || amt <= 0 || !isIsoDateTg(v.docDate)) {
+      if (vatDataError(v)||!isIsoDateTg(v.docDate)) {
         invalidVoucherCount += 1;
         return;
       }
@@ -85,7 +109,7 @@ async function loadAccountingSnapshot(env, account) {
         if (dupItems.length < 5) dupItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)})`);
         return;
       }
-      if (invKey) seenInv.add(invKey);
+      if (invKey && (v.type!=='Hóa đơn đầu vào'||[0,5,8,10].includes(r))) seenInv.add(invKey);
       if(saleAdj){vatOut-=vatAmt;return;}
       if(buyAdj){vatIn-=vatAmt;return;}
       if (v.type === 'Hóa đơn đầu vào') {
