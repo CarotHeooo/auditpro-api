@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.30 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.32 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.30';
+const VERSION = '2.4.32';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -1094,12 +1094,36 @@ async function loadAccountingSnapshot(env, account) {
 
   const inPeriod = d => isIsoDateTg(d) && (!pStart || d>=pStart) && (!pEnd || d<=pEnd);
   function vatPaymentKind(method) {
-    const s = String(method || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim();
-    if(/^(?:thanh toan\s+)?khong dung tien mat[.]?$/.test(s))return 'noncash';
-    if (/\b(chua|khong|not|unpaid)\b/.test(s)) return 'pending';
-    const bank = /^(?:tk\s*)?112\d*$|chuyen\s*khoan|ngan\s*hang|\bbank\b|\bck\b/.test(s);
-    const cash = /^(?:tk\s*)?111\d*$|\btm\b|tien\s*mat|\bcash\b/.test(s);
+    if (typeof method !== 'string' && !Number.isSafeInteger(method)) return 'pending';
+    const s = String(method).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/g,'d').trim().replace(/\s+/g,' ');
+    if (/^(?:thanh toan )?khong dung tien mat[.]?$/.test(s)) return 'noncash';
+    if (/\b(chua|khong|not|unpaid|pending|failed|cho|huy|loi|that bai|du kien|tu choi|se|tra sau|tra cham)\b/.test(s)) return 'pending';
+    const bank = /\b(?:tk\s*)?112\d*\b|\bchuyen\s*khoan\b|\bngan\s*hang\b|\bbank\b|\bck\b/.test(s);
+    const cash = /\b(?:tk\s*)?111\d*\b|\btm\b|\btien\s*mat\b|\bcash\b/.test(s);
     return bank === cash ? 'pending' : bank ? 'bank' : 'cash';
+  }
+
+  // Canonical stored values only. Localized numbers are parsed at import.
+  function vatDataError(v) {
+    const present=x=>x!=null && x!=='';
+    const numeric=x=>typeof x==='number'||(typeof x==='string' && /^\d+(?:\.\d+)?$/.test(x.trim()));
+    const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
+    if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
+    if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
+    if (present(v.vatRate)&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
+    if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
+    const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
+    if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
+    if (present(v.amountExVat)) {
+      const excluded=flags[0]===false;
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*Number(v.vatRate||0)/100));
+      const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
+      if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
+        return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
+      if (!reason && net>amt) return 'Tiền hàng vượt tổng chứng từ.';
+    }
+    return '';
   }
 
   function periodVat(rows) {
@@ -1118,7 +1142,7 @@ async function loadAccountingSnapshot(env, account) {
     rows.forEach((v) => {
       const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
       const amt = Number(v.amount);
-      if (!Number.isFinite(r) || r < 0 || r > 100 || !Number.isFinite(amt) || amt <= 0 || !isIsoDateTg(v.docDate)) {
+      if (vatDataError(v)||!isIsoDateTg(v.docDate)) {
         invalidVoucherCount += 1;
         return;
       }
@@ -1147,7 +1171,7 @@ async function loadAccountingSnapshot(env, account) {
         if (dupItems.length < 5) dupItems.push(`${v.code || v.docNo || v.id} (${fmtVndTg(amt)})`);
         return;
       }
-      if (invKey) seenInv.add(invKey);
+      if (invKey && (v.type!=='Hóa đơn đầu vào'||[0,5,8,10].includes(r))) seenInv.add(invKey);
       if(saleAdj){vatOut-=vatAmt;return;}
       if(buyAdj){vatIn-=vatAmt;return;}
       if (v.type === 'Hóa đơn đầu vào') {
@@ -2170,8 +2194,8 @@ async function lockedBooks(db,id){
   const evidenceMonth=value=>{
     const raw=String(value).trim();
     if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
-    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
+    const vn=raw.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/);
+    const date=vn?[vn[4],vn[3].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
     if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
        new Date(date).toISOString().slice(0,10)!==date)return null;
     return date.slice(0,7);
@@ -2181,6 +2205,16 @@ async function lockedBooks(db,id){
 // Sort JSON object keys so re-serializing a book does not look like an edit.
 function protectedRows(book,months) {
   const result=[];
+  if(!months.size)return result;
+  // Opening balances feed every locked month. New zero-balance accounts remain allowed.
+  function opening(group,id,...values){
+    const amounts=values.map(v=>v==null||v===''?0:Number(v));
+    if(!amounts.every(Number.isFinite))throw Error('Invalid opening balance');
+    if(amounts.some(x=>x!==0))result.push(JSON.stringify([group,id,...amounts]));
+  }
+  opening('VAT','',book.openingVatCredit);
+  for(const a of book.accounts??[])opening('account',a.code,a.openD,a.openC);
+  for(const i of book.inventoryItems??[])opening('inventory',i.id??i.code,i.openQty,i.openVal);
   for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
     const rows=book[group]??[];
     if(!Array.isArray(rows))throw Error('Invalid book');
@@ -2213,7 +2247,9 @@ async function checkLockRevision(db,account,it){
         const before=old.get(period),e=lock.evidence;
         // Preserve legacy locks already stored, including their original evidence.
         if(before){
-          if(JSON.stringify(before.evidence)!==JSON.stringify(e))return false;
+          const stable=x=>JSON.stringify(x,(_,o)=>o&&typeof o==='object'&&!Array.isArray(o)
+            ?Object.fromEntries(Object.keys(o).sort().map(k=>[k,o[k]])):o);
+          if(stable(before)!==stable(lock))return false;
           continue;
         }
         if(e===undefined&&!state.periodLabel&&!lock.lockedAt)continue;
