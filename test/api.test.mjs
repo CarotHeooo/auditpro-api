@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.30', async () => {
+test('health trả phiên bản 2.4.32', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.30');
+  assert.equal(r.data.version, '2.4.32');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -976,4 +976,52 @@ test('42 Chỉ theo chuyển hướng cùng nguồn văn bản',async t=>{
   assert.equal((await helpers.lawMetadata(source)).read,location==='/next');
   assert.equal(calls,location==='/next'?2:1);
  }
+});
+for (const [label,patch,vat,invalid=0,pending=0] of [
+ ['Tiền mặt có cả TK ngân hàng',{paymentMethod:'1111/CK'},0,0,1000000],
+ ['Phủ định chuyển khoản',{paymentMethod:'Chuyển khoản chưa thành công'},0,0,1000000],
+ ['Chuyển khoản thất bại',{paymentMethod:'Chuyển khoản thất bại'},0,0,1000000],
+ ['Dự kiến chuyển khoản',{paymentMethod:'Dự kiến chuyển khoản'},0,0,1000000],
+ ['Khoảng trắng',{paymentMethod:'Không  dùng   tiền mặt'},1000000],
+ ['TK đi kèm tên',{paymentMethod:'TK 1121 - Chuyển khoản'},1000000],
+ ['Cờ VAT xung đột',{vatIncluded:false,amountIncludesVat:true},0,1],
+ ['Cờ sai kiểu',{vatIncluded:'false'},0,1],
+ ['VAT dạng mảng',{vatAmount:[1000000]},0,1],
+ ['VAT dạng boolean',{vatAmount:true},0,1],
+ ['VAT lẻ đồng',{vatAmount:1000000.5},0,1],
+ ['Số tiền lẻ đồng',{amount:11000000.5},0,1],
+ ['Tiền hàng vượt tổng',{amountExVat:12000000},0,1],
+ ['Tiền hàng và thuế lệch tổng',{amountExVat:9000000,vatAmount:900000},0,1],
+ ['Giá chưa thuế',{amount:10000000,amountExVat:10000000,vatIncluded:false},1000000],
+ ['Không ép chuỗi mũ',{amount:'11e6'},0,1],
+ ['Chuỗi số cũ',{amount:'11000000',vatRate:'10'},1000000],
+ ['VAT vượt ngưỡng lưu trữ',{amount:1e14},0,1],
+ ['Đúng ngưỡng',{amount:5000000,paymentMethod:''},0,0,454545],
+ ['Sát dưới ngưỡng',{amount:4999999,paymentMethod:''},454545],
+ ['Không dùng thuế suất mảng',{vatRate:[10]},0,1],
+ ['Không biến VAT trống dạng khoảng trắng thành 0',{vatAmount:' '},0,1]
+])
+test('46 Telegram VAT '+label,async()=>{
+ const {s}=await snapshot40([],[{...input41,...patch}]);
+ assert.deepEqual([s.vatIn,s.invalidVoucherCount,s.pendingPayVat],[vat,invalid,pending]);
+});
+test('46 Telegram bản lỗi không che bản hợp lệ',async()=>{
+ const {s}=await snapshot40([],[{...input41,docNo:'A',vatRate:12},{...input41,docNo:'A'}]);
+ assert.equal(s.vatIn,1000000);
+});
+for(const [name,patch] of [
+ ['Số dư đầu kỳ',{accounts:[{code:'1111',openD:2000000}]}],
+ ['Thuế chuyển kỳ',{openingVatCredit:1000}],
+ ['Tồn đầu kỳ',{inventoryItems:[{id:'i',openQty:1,openVal:1000}]}],
+ ['Sao kê ngày Việt Nam',{bankStatements:[{date:'15-12-2026',amount:100}]}],
+ ['Biên bản thay người khóa',{lockedPeriods:[{period:'2026-12',actor:'Khác'}]}]
+])test('47 Khóa Cloud bảo vệ '+name,async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const state={lockedPeriods:[{period:'2026-12',actor:'KTT'}],accounts:[{code:'1111',openD:0}]};
+ const push=(s,base_updated_at)=>h.call('POST','/api/sync/push',{token,body:{items:[{id:'accounting_state_ws_A',store:'app_state',data:{workspaceId:'A',state:s},base_updated_at}]}});
+ const first=await push(state);assert.equal(first.data.upserted,1);
+ const bad=await push({...state,...patch},first.data.server_time);
+ assert.equal(bad.status,409);assert.equal(bad.data.code,'PERIOD_LOCKED');
+ const next=await push({...state,vouchers:[{id:'new',docDate:'2027-01-01'}]},first.data.server_time);
+ assert.equal(next.data.upserted,1);
 });
