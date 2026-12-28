@@ -22,11 +22,15 @@ async function paymentApprovals(request,env,account,url){
   const team=teams.find(x=>x.company===company);
   if(!team)return deny();
   const sql=s=>env.DB.prepare(s);
+  const _reviewCols='id,company,ref,amount,party,status,maker,made,reviewer,reviewed,reason,payer,paid,proof';
   await sql(`CREATE TABLE IF NOT EXISTS payment_reviews(
     id INTEGER PRIMARY KEY,company TEXT NOT NULL,ref TEXT NOT NULL,amount INTEGER NOT NULL,party TEXT NOT NULL,
     status TEXT NOT NULL,maker TEXT NOT NULL,made TEXT NOT NULL,reviewer TEXT,reviewed TEXT,reason TEXT,
     payer TEXT,paid TEXT,proof TEXT, UNIQUE(company,ref), UNIQUE(company,proof))`).run();
-    await sql('CREATE TABLE IF NOT EXISTS payment_review_history AS SELECT * FROM payment_reviews WHERE 0').run();
+  await sql(`CREATE TABLE IF NOT EXISTS payment_review_history(
+    id INTEGER,company TEXT NOT NULL,ref TEXT NOT NULL,amount INTEGER NOT NULL,party TEXT NOT NULL,
+    status TEXT NOT NULL,maker TEXT NOT NULL,made TEXT NOT NULL,reviewer TEXT,reviewed TEXT,reason TEXT,
+    payer TEXT,paid TEXT,proof TEXT)`).run();
   if(get){
     const before=Number(url.searchParams.get('before')||Number.MAX_SAFE_INTEGER);
     if(!Number.isSafeInteger(before))return reply({error:'Sai trang'},400);
@@ -49,7 +53,7 @@ async function paymentApprovals(request,env,account,url){
       const cond=" WHERE id=? AND status='rejected' AND made=?";
       const args=[old.id,old.made];
       const saved=await env.DB.batch([
-        sql('INSERT INTO payment_review_history SELECT * FROM payment_reviews'+cond).bind(...args),
+        sql('INSERT INTO payment_review_history('+_reviewCols+') SELECT '+_reviewCols+' FROM payment_reviews'+cond).bind(...args),
         sql("UPDATE payment_reviews SET amount=?,party=?,made=?,status='pending',reason=NULL,reviewer=NULL,reviewed=NULL"+cond).bind(amount,party,made,...args)
       ]);
       result=saved[1];

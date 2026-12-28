@@ -73,7 +73,7 @@ function shortText(s, n) {
 }
 function parseRecordData(row) {
   try { const d = JSON.parse((row && row.data) || '{}'); return d && typeof d === 'object' ? d : {}; }
-  catch (_) { return {}; }
+  catch (e) { if (typeof console !== 'undefined' && console.warn) console.warn('[AuditPro:telegram] invalid record JSON:', row && row.id, e && e.message); return {}; }
 }
 function pickField(obj, keys) {
   for (const k of keys) {

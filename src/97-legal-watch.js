@@ -41,7 +41,8 @@ async function lawMetadata([code,url]){
     const iso=date.split(/[-/]/).reverse().join('-');
     if(!isIsoDateTg(iso))throw Error();
     const files=Array.from(html.matchAll(/href=["']([^"'?#]+\.pdf)/gi),m=>m[1]).sort();
-    return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files]))};
+    const bodyDigest=await sha256Hex(String(section[0]||'').replace(/\s+/g,' ').trim());
+    return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files,bodyDigest]))};
   }catch{return {code,url,read:false};}
   finally{clearTimeout(timer);controller.abort();}
 }

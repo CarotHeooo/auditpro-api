@@ -48,7 +48,9 @@ function getCloudAiProviders(env) {
 function checkProviderLimit(res){
   if(res.status!==429)return;
   const header=res.headers.get('Retry-After');
-  const seconds=Number(header)||Math.ceil((Date.parse(header)-Date.now())/1000)||60;
+  const num=header!==null&&String(header).trim()!==''?Number(header):NaN;
+  const parsedDate=Date.parse(header);
+  const seconds=Number.isFinite(num)&&num>=0?num:(Number.isFinite(parsedDate)?Math.ceil((parsedDate-Date.now())/1000):60);
   throw Object.assign(Error('AI quá hạn mức'),{code:'PROVIDER_LIMIT',retryAfter:Math.max(1,Math.min(86400,Math.ceil(seconds)))});
 }
 async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {

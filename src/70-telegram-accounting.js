@@ -48,14 +48,17 @@ async function loadAccountingSnapshot(env, account) {
     const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
     if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
     if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
-    if (present(v.vatRate)&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const _vrStr = present(v.vatRate) ? String(v.vatRate).trim().toUpperCase() : '';
+    const _isExemptVr = _vrStr === 'KCT' || _vrStr === 'KKKNT';
+    if (present(v.vatRate)&&!_isExemptVr&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
     const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
     if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
     const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
     if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
     if (present(v.amountExVat)) {
       const excluded=flags[0]===false;
-      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*Number(v.vatRate||0)/100));
+      const _vrNum=_isExemptVr?0:Number(v.vatRate||0);
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*_vrNum/100));
       const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
       if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
         return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
@@ -78,7 +81,8 @@ async function loadAccountingSnapshot(env, account) {
     const dupItems = [];
     const validInputsForAgg = [];
     rows.forEach((v) => {
-      const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
+      const _rRaw = String(v.vatRate ?? '').trim().toUpperCase();
+      const r = (_rRaw === '' || _rRaw === 'KCT' || _rRaw === 'KKKNT') ? 0 : Number(v.vatRate);
       const amt = Number(v.amount);
       if (vatDataError(v)||!isIsoDateTg(v.docDate)) {
         invalidVoucherCount += 1;
