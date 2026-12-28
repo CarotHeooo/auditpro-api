@@ -1786,7 +1786,7 @@ async function handleLogin(request, env) {
   if ((fails && Number(fails.c) >= 10) || (ipFails && Number(ipFails.c) >= 40)) {
     return jsonResp({ error: 'Đăng nhập sai quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
   }
-  if(fails.c>=5){
+  if(fails && Number(fails.c)>=5){
     const wait=Math.ceil((Date.parse(fails.latest)+1000*2**(fails.c-5)-Date.now())/1000);
     if(wait>0)return jsonResp({error:'Thử lại sau '+wait+' giây.',retry_after:wait},429,request,env);
   }
