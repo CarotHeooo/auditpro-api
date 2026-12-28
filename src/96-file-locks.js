@@ -32,8 +32,8 @@ async function lockedBooks(db,id){
   const evidenceMonth=value=>{
     const raw=String(value).trim();
     if(/^\d{4}-(0[1-9]|1[0-2])$/.test(raw))return raw;
-    const vn=raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    const date=vn?[vn[3],vn[2].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
+    const vn=raw.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/);
+    const date=vn?[vn[4],vn[3].padStart(2,'0'),vn[1].padStart(2,'0')].join('-'):raw.split('T')[0];
     if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||
        new Date(date).toISOString().slice(0,10)!==date)return null;
     return date.slice(0,7);
@@ -43,6 +43,16 @@ async function lockedBooks(db,id){
 // Sort JSON object keys so re-serializing a book does not look like an edit.
 function protectedRows(book,months) {
   const result=[];
+  if(!months.size)return result;
+  // Opening balances feed every locked month. New zero-balance accounts remain allowed.
+  function opening(group,id,...values){
+    const amounts=values.map(v=>v==null||v===''?0:Number(v));
+    if(!amounts.every(Number.isFinite))throw Error('Invalid opening balance');
+    if(amounts.some(x=>x!==0))result.push(JSON.stringify([group,id,...amounts]));
+  }
+  opening('VAT','',book.openingVatCredit);
+  for(const a of book.accounts??[])opening('account',a.code,a.openD,a.openC);
+  for(const i of book.inventoryItems??[])opening('inventory',i.id??i.code,i.openQty,i.openVal);
   for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
     const rows=book[group]??[];
     if(!Array.isArray(rows))throw Error('Invalid book');
@@ -75,7 +85,9 @@ async function checkLockRevision(db,account,it){
         const before=old.get(period),e=lock.evidence;
         // Preserve legacy locks already stored, including their original evidence.
         if(before){
-          if(JSON.stringify(before.evidence)!==JSON.stringify(e))return false;
+          const stable=x=>JSON.stringify(x,(_,o)=>o&&typeof o==='object'&&!Array.isArray(o)
+            ?Object.fromEntries(Object.keys(o).sort().map(k=>[k,o[k]])):o);
+          if(stable(before)!==stable(lock))return false;
           continue;
         }
         if(e===undefined&&!state.periodLabel&&!lock.lockedAt)continue;
