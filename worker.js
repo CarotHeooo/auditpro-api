@@ -663,7 +663,7 @@ function shortText(s, n) {
 }
 function parseRecordData(row) {
   try { const d = JSON.parse((row && row.data) || '{}'); return d && typeof d === 'object' ? d : {}; }
-  catch (_) { return {}; }
+  catch (e) { if (typeof console !== 'undefined' && console.warn) console.warn('[AuditPro:telegram] invalid record JSON:', row && row.id, e && e.message); return {}; }
 }
 function pickField(obj, keys) {
   for (const k of keys) {
@@ -1110,14 +1110,17 @@ async function loadAccountingSnapshot(env, account) {
     const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
     if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
     if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
-    if (present(v.vatRate)&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const _vrStr = present(v.vatRate) ? String(v.vatRate).trim().toUpperCase() : '';
+    const _isExemptVr = _vrStr === 'KCT' || _vrStr === 'KKKNT';
+    if (present(v.vatRate)&&!_isExemptVr&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
     const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
     if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
     const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
     if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
     if (present(v.amountExVat)) {
       const excluded=flags[0]===false;
-      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*Number(v.vatRate||0)/100));
+      const _vrNum=_isExemptVr?0:Number(v.vatRate||0);
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*_vrNum/100));
       const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
       if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
         return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
@@ -1140,7 +1143,8 @@ async function loadAccountingSnapshot(env, account) {
     const dupItems = [];
     const validInputsForAgg = [];
     rows.forEach((v) => {
-      const r = (v.vatRate === '' || v.vatRate == null) ? 0 : Number(v.vatRate);
+      const _rRaw = String(v.vatRate ?? '').trim().toUpperCase();
+      const r = (_rRaw === '' || _rRaw === 'KCT' || _rRaw === 'KKKNT') ? 0 : Number(v.vatRate);
       const amt = Number(v.amount);
       if (vatDataError(v)||!isIsoDateTg(v.docDate)) {
         invalidVoucherCount += 1;
@@ -1948,11 +1952,15 @@ async function paymentApprovals(request,env,account,url){
   const team=teams.find(x=>x.company===company);
   if(!team)return deny();
   const sql=s=>env.DB.prepare(s);
+  const _reviewCols='id,company,ref,amount,party,status,maker,made,reviewer,reviewed,reason,payer,paid,proof';
   await sql(`CREATE TABLE IF NOT EXISTS payment_reviews(
     id INTEGER PRIMARY KEY,company TEXT NOT NULL,ref TEXT NOT NULL,amount INTEGER NOT NULL,party TEXT NOT NULL,
     status TEXT NOT NULL,maker TEXT NOT NULL,made TEXT NOT NULL,reviewer TEXT,reviewed TEXT,reason TEXT,
     payer TEXT,paid TEXT,proof TEXT, UNIQUE(company,ref), UNIQUE(company,proof))`).run();
-    await sql('CREATE TABLE IF NOT EXISTS payment_review_history AS SELECT * FROM payment_reviews WHERE 0').run();
+  await sql(`CREATE TABLE IF NOT EXISTS payment_review_history(
+    id INTEGER,company TEXT NOT NULL,ref TEXT NOT NULL,amount INTEGER NOT NULL,party TEXT NOT NULL,
+    status TEXT NOT NULL,maker TEXT NOT NULL,made TEXT NOT NULL,reviewer TEXT,reviewed TEXT,reason TEXT,
+    payer TEXT,paid TEXT,proof TEXT)`).run();
   if(get){
     const before=Number(url.searchParams.get('before')||Number.MAX_SAFE_INTEGER);
     if(!Number.isSafeInteger(before))return reply({error:'Sai trang'},400);
@@ -1975,7 +1983,7 @@ async function paymentApprovals(request,env,account,url){
       const cond=" WHERE id=? AND status='rejected' AND made=?";
       const args=[old.id,old.made];
       const saved=await env.DB.batch([
-        sql('INSERT INTO payment_review_history SELECT * FROM payment_reviews'+cond).bind(...args),
+        sql('INSERT INTO payment_review_history('+_reviewCols+') SELECT '+_reviewCols+' FROM payment_reviews'+cond).bind(...args),
         sql("UPDATE payment_reviews SET amount=?,party=?,made=?,status='pending',reason=NULL,reviewer=NULL,reviewed=NULL"+cond).bind(amount,party,made,...args)
       ]);
       result=saved[1];
@@ -2046,7 +2054,9 @@ function getCloudAiProviders(env) {
 function checkProviderLimit(res){
   if(res.status!==429)return;
   const header=res.headers.get('Retry-After');
-  const seconds=Number(header)||Math.ceil((Date.parse(header)-Date.now())/1000)||60;
+  const num=header!==null&&String(header).trim()!==''?Number(header):NaN;
+  const parsedDate=Date.parse(header);
+  const seconds=Number.isFinite(num)&&num>=0?num:(Number.isFinite(parsedDate)?Math.ceil((parsedDate-Date.now())/1000):60);
   throw Object.assign(Error('AI quá hạn mức'),{code:'PROVIDER_LIMIT',retryAfter:Math.max(1,Math.min(86400,Math.ceil(seconds)))});
 }
 async function callCloudAiProvider(env, { provider, model, system, userText, imagesBase64, maxTokens, temperature, deadline=Date.now()+35000, signal }) {
@@ -2379,7 +2389,8 @@ async function lawMetadata([code,url]){
     const iso=date.split(/[-/]/).reverse().join('-');
     if(!isIsoDateTg(iso))throw Error();
     const files=Array.from(html.matchAll(/href=["']([^"'?#]+\.pdf)/gi),m=>m[1]).sort();
-    return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files]))};
+    const bodyDigest=await sha256Hex(String(section[0]||'').replace(/\s+/g,' ').trim());
+    return {code,url,read:true,effective:date.replace(/-/g,'/'),fingerprint:await sha256Hex(JSON.stringify([title,date,files,bodyDigest]))};
   }catch{return {code,url,read:false};}
   finally{clearTimeout(timer);controller.abort();}
 }
