@@ -1,3 +1,4 @@
+// AuditPro · Đọc AGENTS.md trước khi sửa. AP05–06 · Quyền, khóa kỳ, độ tin cậy AI và đồng bộ. Sửa src/*.js rồi npm run build.
 // Repo: CarotHeooo/auditpro-api | File: worker.js
 // AuditPro Backend v2.4.38 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
