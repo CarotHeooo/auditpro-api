@@ -51,6 +51,13 @@ function protectedRows(book,months) {
     if(amounts.some(x=>x!==0))result.push(JSON.stringify([group,id,...amounts]));
   }
   opening('VAT','',book.openingVatCredit);
+  // Annual CIT inputs affect each month in the same financial year.
+  for(const year of new Set([...months].map(m=>m.slice(0,4)))){
+    const tax=book.taxPolicy||{};
+    const p=tax.byYear?.[year]??tax;
+    if([p.prevRevenueYear,p.prevYearRevenue,p.citRateOverride,p.citRatePct].every(v=>v==null))continue;
+    result.push(JSON.stringify(['CIT',year,p.prevRevenueYear,p.prevYearRevenue,p.citRateOverride,p.citRatePct]));
+  }
   for(const a of book.accounts??[])opening('account',a.code,a.openD,a.openC);
   for(const i of book.inventoryItems??[])opening('inventory',i.id??i.code,i.openQty,i.openVal);
   for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
@@ -68,7 +75,7 @@ function protectedRows(book,months) {
 }
 
 // A stale sync, tombstone or partial backup must not silently remove a lock.
-async function checkLockRevision(db,account,it){
+async function checkLockRevision(db,account,it,env){
   if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
   if(it.id!=='accounting_state_v1' && it.data?.workspaceId!==undefined &&
      it.data.workspaceId!==it.id.slice('accounting_state_ws_'.length))return null;
@@ -118,7 +125,10 @@ async function checkLockRevision(db,account,it){
     const shared=new Set([...prior].filter(p=>retained.has(p)));
     if(shared.size){
       try {
-        const a=protectedRows(prev,shared),b=protectedRows(fresh,shared);
+        const packed=prev.journalPack||fresh.journalPack;
+        if(packed&&await retainedJournal(env,account,ws,prev,shared)!==await retainedJournal(env,account,ws,fresh,shared))return false;
+        const a=protectedRows(packed?{...prev,journalEntries:[]}:prev,shared);
+        const b=protectedRows(packed?{...fresh,journalEntries:[]}:fresh,shared);
         if(a.length!==b.length||a.some((line,i)=>line!==b[i]))return false;
       }catch{return null;}
     }
@@ -132,7 +142,7 @@ async function checkLockRevision(db,account,it){
   }
   return true;
 }
-async function protectedEvidence(db,accountId,key,sha){
+async function protectedEvidence(db,accountId,key,sha,env){
   const books=await lockedBooks(db,accountId);
   if(!books.length)return false;
   const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
@@ -161,7 +171,11 @@ async function protectedEvidence(db,accountId,key,sha){
     const linked=r=>refs(r)||ids.has(r.documentId)||ids.has(String(r.sourceRef||'').replace(/^smartscan:/,''));
     const vouchers=(state.vouchers||[]).filter(linked);
     const voucherIds=new Set(vouchers.map(v=>v.id).filter(Boolean));
-    const journals=(state.journalEntries||[]).filter(j=>linked(j)||voucherIds.has(j.voucherId));
+    const journals=[];
+    try{
+      for await(const rows of journalPages(env,{id:accountId},ws,state))
+        for(const j of rows)if(linked(j)||voucherIds.has(j.voucherId))journals.push(j);
+    }catch{return true;}
     for(const row of [...matches,...vouchers,...journals]){
       identified=true;
       const periods=dates(row);

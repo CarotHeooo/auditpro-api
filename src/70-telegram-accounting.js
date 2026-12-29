@@ -1,6 +1,6 @@
 function fmtVndTg(n) {
-  const v = Math.round(Number(n) || 0);
-  return v.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.') + 'đ';
+  const value=Number(n);
+  return Number.isFinite(value)?value.toLocaleString('vi-VN',{maximumFractionDigits:2})+'đ':'Chưa xác định';
 }
 function isIsoDateTg(s) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10)===s;
@@ -42,23 +42,29 @@ async function loadAccountingSnapshot(env, account) {
   }
 
   // Canonical stored values only. Localized numbers are parsed at import.
+  function vatCategory(v) {
+    const code=String(v.vatCode||'').trim().toUpperCase();
+    const rate=typeof v.vatRate==='string'?v.vatRate.trim().toUpperCase():'';
+    return ['KCT','KKKNT'].includes(code)?code:['KCT','KKKNT'].includes(rate)?rate:'';
+  }
   function vatDataError(v) {
     const present=x=>x!=null && x!=='';
     const numeric=x=>typeof x==='number'||(typeof x==='string' && /^\d+(?:\.\d+)?$/.test(x.trim()));
     const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
     if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
     if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
-    const _vrStr = present(v.vatRate) ? String(v.vatRate).trim().toUpperCase() : '';
-    const _isExemptVr = _vrStr === 'KCT' || _vrStr === 'KKKNT';
-    if (present(v.vatRate)&&!_isExemptVr&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const category=vatCategory(v);
+    const coded=category&&typeof v.vatRate==='string'&&v.vatRate.trim().toUpperCase()===category;
+    if (present(v.vatRate)&&!coded&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const rate=coded?0:Number(v.vatRate||0);
+    if(category&&rate!==0||rate===0&&Number(v.vatAmount)>0)return 'Mã miễn kê khai, 0% hoặc thiếu thuế suất không khớp tiền thuế.';
     const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
     if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
     const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
     if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
     if (present(v.amountExVat)) {
       const excluded=flags[0]===false;
-      const _vrNum=_isExemptVr?0:Number(v.vatRate||0);
-      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*_vrNum/100));
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*rate/100));
       const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
       if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
         return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
@@ -133,7 +139,7 @@ async function loadAccountingSnapshot(env, account) {
     for(const {v,amt,pay,vatAmt} of validInputsForAgg){
       const cash=isCashMethodTg(pay),dayTotal=dayCashTotals.get(normSellerDayTg(v))||0;
       const grouped=cash&&dayTotal>=5000000;
-      if(isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
+      if(!vatAmt||isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
       const id=v.code||v.docNo||v.id;
       if(cash){
         cashRiskCount++;vatAtRisk+=vatAmt;
@@ -150,35 +156,44 @@ async function loadAccountingSnapshot(env, account) {
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
+  const accounts=Array.isArray(st.accounts)?new Set(st.accounts.map(a=>String(a?.code))):null;
   function validLine(l){
     if([l?.debit,l?.credit].some(v=>v!=null&&v!==''&&
       (!['number','string'].includes(typeof v)||!/^\d+(?:\.\d{1,2})?$/.test(String(v).trim())||!Number.isSafeInteger(Math.round(Number(v)*100)))))return false;
     const d=Number(l?.debit??0),c=Number(l?.credit??0);
-    return !!String(l?.account||'').trim() && [d,c].every(x=>Number.isFinite(x)&&x>=0) && !(d&&c);
+    const code=String(l?.account||'').trim();
+    return !!code && (!accounts||accounts.has(code)) && [d,c].every(x=>Number.isFinite(x)&&x>=0&&x<=9e13) && (d>0)!==(c>0);
   }
-  entries.forEach((e) => {
+  function countJournal(e){
     if(!isIsoDateTg(e.date)){invalidEntryCount++;return;}
     if (!inPeriod(e.date)) return;
     const lines = Array.isArray(e.lines) ? e.lines : [];
     if(lines.length<2||!lines.every(validLine)||!lines.some(l=>Number(l.debit)>0||Number(l.credit)>0)){
       invalidEntryCount++;return;
     }
+    const has=prefix=>lines.some(l=>String(l.account).trim().startsWith(prefix));
+    const closing=has('911')||(e.isClosing===true&&!(has('154')&&has('632')));
+    let dSum=0,cSum=0,income=0,cost=0;
+    for(const ln of lines){
+      const acc=String(ln.account).trim();
+      const d=Math.round(Number(ln.debit||0)*100),c=Math.round(Number(ln.credit||0)*100);
+      dSum+=d;cSum+=c;
+      if(closing)continue;
+      if(/^[57]/.test(acc))income+=c-d;
+      if(/^[68]/.test(acc)&&!/^(621|622|623|627)/.test(acc))cost+=d-c;
+    }
+    if(![totalDebit+dSum,totalCredit+cSum].every(Number.isSafeInteger)){invalidEntryCount++;return;}
     entryCount++;
-    const closing = e.isClosing===true || lines.some(ln=>String(ln?.account||'').startsWith('911'));
-    let dSum = 0, cSum = 0;
-    lines.forEach((ln) => {
-      const acc = String((ln && ln.account) || '').trim();
-      const d = Number((ln && ln.debit) || 0) || 0;
-      const c = Number((ln && ln.credit) || 0) || 0;
-      dSum += d; cSum += c;
-      if (!closing) {
-        if (acc.startsWith('5') || acc.startsWith('7')) revenue += (c - d);
-        if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
-      }
-    });
-    totalDebit += Math.round(dSum*100); totalCredit += Math.round(cSum*100);
-    if (Math.round(dSum*100)!==Math.round(cSum*100)) unbalancedCount += 1;
-  });
+    totalDebit+=dSum;totalCredit+=cSum;
+    if(dSum!==cSum)unbalancedCount++;
+    revenue+=income;expenses+=cost;
+  }
+  if(st.journalPack){
+    try{
+      for await(const page of journalPages(env,account,activeWsId,st))
+        for(const e of page)if(e&&!e.voided&&(!e.status||e.status==='posted'))countJournal(e);
+    }catch{return null;}
+  }else entries.forEach(countJournal);
 
   // Cùng quy tắc kết chuyển với web (computeVatCarryForward).
   let openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit) || 0));
@@ -202,9 +217,9 @@ async function loadAccountingSnapshot(env, account) {
     updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
     voucherCount: vouchers.filter(v=>inPeriod(v.docDate)).length,
     entryCount, invalidEntryCount,
-    revenue: Math.round(revenue),
-    expenses: Math.round(expenses),
-    profit: Math.round(revenue - expenses),
+    revenue: revenue/100,
+    expenses: expenses/100,
+    profit: (revenue-expenses)/100,
     totalDebit: totalDebit/100,
     totalCredit: totalCredit/100,
     unbalancedCount,
@@ -338,9 +353,9 @@ async function aiScreen(env, account, question) {
       if (titles.length) ctxLines.push(`${store} gần nhất: ` + titles.join(' | '));
     }
     const accSnap = await loadAccountingSnapshot(env, account);
-    if (accSnap) {
+    if (accSnap && !accSnap.invalidEntryCount && !accSnap.unbalancedCount && !accSnap.invalidVoucherCount) {
       ctxLines.push(
-        `Kế toán (${accSnap.wsName}, ${accSnap.regime}, kỳ ${accSnap.periodLabel}): ` +
+        `Kế toán (D1/R2 lúc ${accSnap.updatedAt}, ${accSnap.wsName}, ${accSnap.regime}, kỳ ${accSnap.periodLabel}): ` +
         `${accSnap.voucherCount} CT, ${accSnap.entryCount} BT, ` +
         `DT=${fmtVndTg(accSnap.revenue)}, CP=${fmtVndTg(accSnap.expenses)}, LN=${fmtVndTg(accSnap.profit)}, ` +
         `VAT vào=${fmtVndTg(accSnap.vatIn)}, VAT ra=${fmtVndTg(accSnap.vatOut)}, ` +
@@ -350,6 +365,9 @@ async function aiScreen(env, account, question) {
       );
     }
   } catch (_) { console.warn('[AuditPro] accountingNotification'); }
+  const source=ctxLines.find(x=>x.startsWith('Kế toán (D1/R2'));
+  if(!source&&/kế toán|doanh thu|lợi nhuận|tiền mặt|sổ cái|số dư|công nợ|thuế|bút toán|hóa đơn|hoá đơn|bctc|vat/i.test(q))
+    return {text:'Chưa xác minh được sổ Cloud. Đồng bộ và kiểm tra dữ liệu trước khi hỏi về số liệu kế toán.',keyboard:accKeyboard()};
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;
@@ -364,7 +382,7 @@ async function aiScreen(env, account, question) {
       const {text}=aiOut;
       if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
       // Slot already reserved atomically in checkAiRateLimit
-      return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,
+      return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 2900))}\n\n${source?'Nguồn đối chiếu: '+esc(source.slice(0,550)):'Chưa xác minh sổ kế toán.'}`,
         keyboard: { inline_keyboard: [[btn('🤖 Hỏi tiếp: gõ /ai ...', 'ai_help')], menuRow()] } };
     } catch (err) { lastErr = err; }
   }
