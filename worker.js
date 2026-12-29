@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.37 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.38 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.37';
+const VERSION = '2.4.38';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -994,6 +994,33 @@ async function updateFindingStatus(env, account, id, code, chatType) {
   await writeLog(env, account.id, 'telegram_finding_status', `${id}: ${label}`);
   return detailScreen(env, account, 'findings', id, chatType, `✅ Đã đổi trạng thái: <b>${esc(label)}</b>`);
 }
+// Cloud snapshots are standalone. References into a device or journal bucket
+// are not a substitute for the entries needed during a restore.
+function validateSnapshotStore(store,rows){
+  if(!Array.isArray(rows))throw Error('Kho '+store+' phải là danh sách.');
+  const seen=new Set();
+  for(const row of rows){
+    if(!row||!['string','number'].includes(typeof row.id)||!row.id||!String(row.id).trim()||seen.has(String(row.id)))
+      throw Error('Thiếu hoặc trùng ID ở kho '+store+'.');
+    seen.add(String(row.id));
+    if(store!=='app_state')continue;
+    const d=row.data??row;
+    if(row.id==='smart_scan_queue_v1'){
+      const q=typeof d.queue==='string'?JSON.parse(d.queue):d.queue;
+      validateSnapshotStore('Smart Scan',q?.records);
+      continue;
+    }
+    const ws=String(row.id).startsWith('accounting_state_ws_')?row.id.slice(20):'';
+    const states=ws?{[ws]:d.state}:row.id==='accounting_state_v1'?d.states:null;
+    if(!states||typeof states!=='object'||Array.isArray(states)||ws&&d.workspaceId!==undefined&&ws!==d.workspaceId)
+      throw Error('Không xác nhận được hồ sơ kế toán.');
+    for(const [key,state] of Object.entries(states)){
+      if(!/^[a-zA-Z0-9_-]{1,48}$/.test(key)||['__proto__','constructor','prototype'].includes(key)||
+         state?.bookV2||state?.journalPack||!['accounts','vouchers','journalEntries'].every(k=>Array.isArray(state?.[k])))
+        throw Error('Sổ thiếu dữ liệu hoặc chỉ chứa tham chiếu. Hãy sao lưu riêng bằng R2 hoặc JSON trong Kế toán.');
+    }
+  }
+}
 async function createSnapshotBackup(env, account, note) {
   const res = await env.DB.prepare(
     'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10000'
@@ -1002,12 +1029,14 @@ async function createSnapshotBackup(env, account, note) {
   ALLOWED_STORES.forEach((s) => { dataObj[s] = []; });
   let recordCount = 0;
   for (const row of (res.results || [])) {
-    if (!dataObj[row.store]) continue;
-    const data = parseRecordData(row);
-    const obj = { id: row.id, ...data };
+    if (!ALLOWED_STORES.has(row.store))throw Error('Không xác minh được kho dữ liệu.');
+    const data=readProtectedBook(row.data);
+    if(data.id!=null&&String(data.id)!==row.id)throw Error('Sai ID bản ghi sao lưu.');
+    const obj = {...data,id:row.id};
     if (row.audit_id && !obj.audit_id) obj.audit_id = row.audit_id;
     dataObj[row.store].push(obj); recordCount++;
   }
+  for(const store of ALLOWED_STORES)validateSnapshotStore(store,dataObj[store]);
   const serialized = JSON.stringify(dataObj);
   const checksum = await sha256Hex(serialized);
   const now = nowISO();
@@ -2806,10 +2835,13 @@ export default {
         }
         const clean = {};
         let recordCount = 0;
-        ALLOWED_STORES.forEach((s) => {
-          clean[s] = Array.isArray(dataObj[s]) ? dataObj[s] : [];
-          recordCount += clean[s].length;
-        });
+        for(const store of ALLOWED_STORES){
+          const rows=Object.hasOwn(dataObj,store)?dataObj[store]:[];
+          try{validateSnapshotStore(store,rows);}
+          catch(err){return jsonResp({code:'INVALID_BACKUP',error:err instanceof SyntaxError?'Dữ liệu Smart Scan không hợp lệ.':err.message},400,request,env);}
+          clean[store]=rows;
+          recordCount+=rows.length;
+        }
         const serialized = JSON.stringify(clean);
         const checksum = await sha256Hex(serialized);
         const now = nowISO();
@@ -2910,6 +2942,8 @@ export default {
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE delete_started=0 AND id = ? AND account_id = ?')
           .bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        if(meta.r2_key!=='backups/'+account.id+'/'+id+'.json')
+          return jsonResp({code:'BACKUP_KEY_INVALID',error:'Đường dẫn không khớp tài khoản hoặc mã bản sao.'},409,request,env);
         const obj = await env.FILES.get(meta.r2_key);
         if (!obj) return jsonResp({ error: 'File sao lưu trên R2 không tồn tại.' }, 404, request, env);
         const text = await obj.text();
