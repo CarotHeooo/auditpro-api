@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.35', async () => {
+test('health trả phiên bản 2.4.37', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.35');
+  assert.equal(r.data.version, '2.4.37');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -1185,4 +1185,20 @@ test('Backup: migrate old catalog without losing entries, reject wrong account k
   assert.equal((await h.call('DELETE')).data.code,'BACKUP_KEY_INVALID');
   assert.equal(h.FILES._map.size,1);
   assert.deepEqual(await h.list(),h.ids);
+});
+test('G12 Telegram loại VAT 0% sai tiền và không đếm rủi ro VAT bằng 0',async()=>{
+ const {s}=await snapshot40([],[
+ {...input41,docNo:'A',vatRate:0,vatAmount:500},
+ {...input41,docNo:'B',vatCode:'KCT',vatAmount:100},
+ {...input41,docNo:'C',vatRate:'KKKNT',paymentMethod:'TM'}]);
+ assert.deepEqual([s.invalidVoucherCount,s.vatIn,s.cashRiskCount],[2,0,0]);
+});
+test('G12 khóa chính sách TNDN theo năm, giữ năm khác được phép chỉnh',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const push=(byYear,base_updated_at)=>h.call('POST','/api/sync/push',{token,body:{items:[{
+ store:'app_state',id:'accounting_state_ws_A',base_updated_at,data:{state:{lockedPeriods:['2026-12'],taxPolicy:{byYear}}}}]}});
+ const first=await push({2026:{prevYearRevenue:2000000000}});
+ assert.equal(first.data.upserted,1);
+ assert.equal((await push({2026:{prevYearRevenue:0}},first.data.server_time)).data.code,'PERIOD_LOCKED');
+ assert.equal((await push({2026:{prevYearRevenue:2000000000},2027:{prevYearRevenue:0}},first.data.server_time)).data.upserted,1);
 });
