@@ -1,13 +1,13 @@
 // AuditPro · Đọc AGENTS.md trước khi sửa. AP05–06 · Quyền, khóa kỳ, độ tin cậy AI và đồng bộ. Sửa src/*.js rồi npm run build.
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.38 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.39 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.38';
+const VERSION = '2.4.39';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -310,12 +310,13 @@ async function computeStorageUsage(env, accountId) {
       else evidenceBytes += sz;
     }
   } catch (_) { console.warn('[AuditPro] storageEstimate'); }
+  let incomplete=false;
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
   for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`, `journals/${accountId}/`]) {
     let cursor;
     let pages = 0;
     do {
-      const listed = await env.FILES.list({ prefix, limit: 500, cursor });
+      const listed = await env.FILES.list({ prefix, limit: 1000, cursor });
       for (const obj of (listed && Array.isArray(listed.objects) ? listed.objects : [])) {
         const k = String(obj.key || '');
         if (seenFromMeta.has(k)) continue;
@@ -329,7 +330,9 @@ async function computeStorageUsage(env, accountId) {
       }
       cursor = listed && listed.truncated ? listed.cursor : undefined;
       pages++;
-    } while (cursor && pages < 4);
+      if(listed?.truncated && !cursor) incomplete=true;
+    } while (cursor && pages < 40);
+    if(cursor) incomplete=true;
   }
   const totalR2 = evidenceBytes + docsBytes + backupBytes;
   const r2Pct = Math.round((totalR2 / R2_QUOTA_BYTES) * 1000) / 10;
@@ -359,7 +362,7 @@ async function computeStorageUsage(env, accountId) {
       docs_quota_bytes: R2_CAT_DOCS_BYTES,
       backup_bytes: backupBytes,
       backup_quota_bytes: R2_CAT_BACKUP_BYTES,
-      count: fileCount,
+      count: fileCount, incomplete,
       dedup_saved_bytes: dedupSavedBytes,
       upload_blocked: r2Pct >= R2_HARD_STOP_PCT,
     },
@@ -372,6 +375,7 @@ async function computeStorageUsage(env, accountId) {
       level: storageLevel(d1Pct),
     },
     warnings: [
+      incomplete ? 'Chưa kiểm kê hết R2. Dung lượng hiển thị chỉ là mức tối thiểu.' : '',
       r2Pct >= R2_HARD_STOP_PCT ? `R2 đã đạt ${r2Pct}% (≥95%) — tạm khóa tải lên mới để giữ gói $0.` :
       r2Pct >= R2_WARN_85_PCT ? `Cảnh báo: R2 đã dùng ${r2Pct}% (≥85%). Nên dọn bớt bản sao lưu cũ.` :
       r2Pct >= R2_WARN_70_PCT ? `Lưu ý: R2 đã dùng ${r2Pct}% (≥70%).` : '',
@@ -423,6 +427,22 @@ async function guardedBucketPut(env,key,data,opts){
   }finally{
     try{await sql('DELETE FROM r2_inflight WHERE id=?').bind(id).run();}catch(_){/* expires automatically on next cleanup */}
   }
+}
+
+function syncClockStatement(env,account){
+  return env.DB.prepare(`INSERT INTO sync_clock(account_id,stamp)
+          VALUES(?,max(?,coalesce((SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(updated_at),'+0.001 seconds')
+            FROM records WHERE account_id=?),'')))
+          ON CONFLICT(account_id) DO UPDATE SET stamp=max(excluded.stamp,
+            strftime('%Y-%m-%dT%H:%M:%fZ',sync_clock.stamp,'+0.001 seconds')) RETURNING stamp`)
+          .bind(account.id,nowISO(),account.id);
+}
+function registerFile(env,account,key,name,contentType,cat,sha256,size,nowIso){
+  return env.DB.prepare(
+          `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM cloud_files WHERE account_id=? AND sha256=?)`
+        ).bind(key, account.id, name, contentType, cat, sha256, size, nowIso, nowIso,account.id,sha256);
 }
 
 const AI_RATE_LIMIT_PER_MIN = 15;
@@ -814,29 +834,28 @@ async function statsScreen(env, account) {
     keyboard: { inline_keyboard: [menuRow()] },
   };
 }
-async function listScreen(env, account, store, auditId) {
-  let res;
-  if (auditId) {
-    res = await env.DB.prepare(
-      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND audit_id = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
-    ).bind(account.id, store, auditId).all();
-  } else {
-    res = await env.DB.prepare(
-      'SELECT id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 10'
-    ).bind(account.id, store).all();
-  }
-  const rows = res.results || [];
+async function listScreen(env, account, store, auditId='', page=0) {
+  const res=await env.DB.prepare(
+    `SELECT id,audit_id,data,updated_at FROM records WHERE account_id=? AND store=? AND deleted=0
+     ${auditId?'AND audit_id=?':''} ORDER BY updated_at DESC,id DESC LIMIT 11 OFFSET ?`
+  ).bind(account.id,store,...(auditId?[auditId]:[]),page*10).all();
+  const rows=res.results.slice(0,10);
   const label = TG_STORE_LABEL[store] || store;
   if (!rows.length) {
     return { text: `${label}\n\nTài khoản này chưa có dữ liệu.`, keyboard: { inline_keyboard: [menuRow()] } };
   }
-  const lines = [`${label} <b>gần nhất</b>`, 'Bấm một mục để xem chi tiết.'];
+  const lines = [`${label} <b>· Trang ${page+1}</b>`, 'Bấm một mục để xem chi tiết.'];
   const buttons = [];
   rows.forEach((row, i) => {
     const data = parseRecordData(row); const title = recordTitle(row, data); const status = recordStatus(data);
     lines.push(`${i + 1}. <b>${esc(shortText(title, 80))}</b>${status ? ' — ' + esc(status) : ''}`);
     buttons.push([btn(`${i + 1}. ${shortText(title, 42)}`, cbData(`v:${TG_STORE_CODE[store]}:${row.id}`))]);
   });
+  const nav=[];
+  const pageKey=n=>cbData(`pg:${TG_STORE_CODE[store]}:${n}:${auditId}`);
+  if(page)nav.push(btn('← Trước',pageKey(page-1)));
+  if(res.results.length>10)nav.push(btn('Tiếp →',pageKey(page+1)));
+  if(nav.length)buttons.push(nav);
   buttons.push(menuRow());
   return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
 }
@@ -883,8 +902,9 @@ async function detailScreen(env, account, store, id, chatType, prefix) {
     buttons.push([btn('⬅ Danh sách kiểm toán', 'audits')]);
   }
   if (store === 'findings') {
-    buttons.push([btn('🔓 Mở', cbData(`fs:o:${row.id}`)), btn('🛠 Đang xử lý', cbData(`fs:p:${row.id}`)),
-      btn('✅ Hoàn thành', cbData(`fs:d:${row.id}`))]);
+    const rev = Date.parse(row.updated_at).toString(36);
+    buttons.push([btn('🔓 Mở', cbData(`fs:o:${rev}:${row.id}`)), btn('🛠 Đang xử lý', cbData(`fs:p:${rev}:${row.id}`)),
+      btn('✅ Hoàn thành', cbData(`fs:d:${rev}:${row.id}`))]);
     buttons.push([btn('⬅ Danh sách phát hiện', 'findings')]);
   }
   if (store === 'documents') buttons.push([btn('⬅ Danh sách tài liệu', 'documents')]);
@@ -892,11 +912,11 @@ async function detailScreen(env, account, store, id, chatType, prefix) {
   buttons.push(menuRow());
   return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
 }
-async function backupsScreen(env, account, prefix) {
+async function backupsScreen(env, account, prefix, page=0) {
   const res = await env.DB.prepare(
-    'SELECT id, record_count, note, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 8'
-  ).bind(account.id).all();
-  const rows = res.results || []; const lines = [];
+    'SELECT id, record_count, note, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC,id DESC LIMIT 9 OFFSET ?'
+  ).bind(account.id,page*8).all();
+  const rows = res.results.slice(0,8); const lines = [];
   if (prefix) lines.push(prefix, '');
   lines.push('💾 <b>Bản sao lưu của tài khoản</b>');
   if (!rows.length) lines.push('Chưa có backup nào.');
@@ -904,8 +924,11 @@ async function backupsScreen(env, account, prefix) {
     lines.push(`• <code>${esc(x.id)}</code> — ${x.record_count} bản ghi`);
     lines.push(`  ${esc(formatDateTimeVN(x.created_at))}${x.note ? ' · ' + esc(shortText(x.note, 60)) : ''}`);
   }
+  const nav=[];
+  if(page)nav.push(btn('← Trước','bk:'+(page-1)));
+  if(res.results.length>8)nav.push(btn('Tiếp →','bk:'+(page+1)));
   return { text: lines.join('\n'),
-    keyboard: { inline_keyboard: [[btn('➕ Tạo backup ngay', 'backup_now')], menuRow()] } };
+    keyboard: { inline_keyboard: [...(nav.length?[nav]:[]),[btn('➕ Tạo backup ngay', 'backup_now')], menuRow()] } };
 }
 async function logsScreen(env, account) {
   const res = await env.DB.prepare(
@@ -925,16 +948,40 @@ async function searchScreen(env, account, keyword) {
     return { text: '🔎 Gõ /tim kèm từ khóa, ví dụ:\n<code>/tim thuế</code>\nHoặc nhắn thẳng từ khóa vào đây.',
       keyboard: { inline_keyboard: [menuRow()] } };
   }
-  const like = '%' + kw.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
-  const res = await env.DB.prepare(
-    "SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 AND store <> 'app_state' AND data LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15"
-  ).bind(account.id, like).all();
-  const rows = res.results || [];
+  // SQLite LIKE không gấp chữ hoa/thường tiếng Việt. Chỉ xét giá trị, không dò tên khóa JSON.
+  const needle=kw.normalize('NFC').toLowerCase();
+  const rows=[];
+  let cursor=null;
+  for(let page=0; page<30 && rows.length<15; page++){
+    const sql=`SELECT store,id,audit_id,data,updated_at FROM records
+      WHERE account_id=? AND deleted=0 AND store<>'app_state'
+      ${cursor?'AND (updated_at,store,id)<(?,?,?)':''}
+      ORDER BY updated_at DESC,store DESC,id DESC LIMIT 50`;
+    const batch=(await env.DB.prepare(sql).bind(account.id,...(cursor||[])).all()).results || [];
+    for(const row of batch){
+      let found=false;
+      const values=[parseRecordData(row)];
+      while(values.length && !found){
+        const v=values.pop();
+        if(v && typeof v==='object'){
+          for(const child of Object.values(v)) values.push(child);
+        }else if(typeof v==='string'||typeof v==='number'){
+          found=String(v).normalize('NFC').toLowerCase().includes(needle);
+        }
+      }
+      if(found) rows.push(row);
+      if(rows.length===15) break;
+    }
+    const last=batch.at(-1);
+    cursor=batch.length===50?[last.updated_at,last.store,last.id]:null;
+    if(!cursor) break;
+  }
+  const limitNote=cursor||rows.length===15?'\nĐã giới hạn kết quả. Mở web để tra cứu toàn bộ.':'';
   if (!rows.length) {
-    return { text: `🔎 Không thấy dữ liệu chứa “${esc(kw)}” trong tài khoản này.`,
+    return { text: `🔎 Không thấy dữ liệu chứa “${esc(kw)}” trong tài khoản này.${limitNote}`,
       keyboard: { inline_keyboard: [menuRow()] } };
   }
-  const lines = [`🔎 <b>Kết quả cho “${esc(kw)}”</b>`]; const buttons = [];
+  const lines = [`🔎 <b>Kết quả cho “${esc(kw)}”</b>${limitNote}`]; const buttons = [];
   rows.forEach((row, i) => {
     const data = parseRecordData(row); const title = recordTitle(row, data);
     lines.push(`${i + 1}. ${esc(TG_STORE_LABEL[row.store] || row.store)}: <b>${esc(shortText(title, 80))}</b>`);
@@ -945,12 +992,14 @@ async function searchScreen(env, account, keyword) {
   buttons.push(menuRow());
   return { text: lines.join('\n'), keyboard: { inline_keyboard: buttons } };
 }
-async function createRecord(env, account, store, data, auditId) {
-  const now = nowISO();
-  await env.DB.prepare(
-    'INSERT INTO records (account_id, store, id, audit_id, data, updated_at, deleted) VALUES (?, ?, ?, ?, ?, ?, 0)'
-  ).bind(account.id, store, String(data.id), String(auditId || ''), JSON.stringify(data), now).run();
-  return now;
+function recordInsert(env,account,store,data,auditId,proof=null){
+  const condition=proof?' AND EXISTS(SELECT 1 FROM cloud_files WHERE account_id=? AND key=? AND sha256=? AND ref_count>0)':'';
+  return env.DB.prepare(`INSERT INTO records (account_id,store,id,audit_id,data,updated_at,deleted)
+    SELECT ?,?,?,?,json_set(?, '$.updated_at', stamp),stamp,0 FROM sync_clock WHERE account_id=?${condition}`)
+    .bind(account.id,store,String(data.id),String(auditId||''),JSON.stringify(data),account.id,...(proof?[account.id,proof.key,proof.sha]:[]));
+}
+async function createRecord(env,account,store,data,auditId){
+  await env.DB.batch([syncClockStatement(env,account),recordInsert(env,account,store,data,auditId)]);
 }
 async function createFindingScreen(env, account, title, chatType) {
   const clean = String(title || '').trim().slice(0, 500);
@@ -980,7 +1029,7 @@ async function createNoteScreen(env, account, text) {
   return { text: `✅ Đã lưu ghi chú vào tài khoản @${esc(account.username)}.\n${esc(clean)}`,
     keyboard: { inline_keyboard: [menuRow()] } };
 }
-async function updateFindingStatus(env, account, id, code, chatType) {
+async function updateFindingStatus(env, account, id, code, chatType, rev) {
   const labels = { o: 'Mở', p: 'Đang xử lý', d: 'Hoàn thành' };
   const label = labels[code];
   if (!label) return menuScreen(env, chatType, account);
@@ -988,15 +1037,24 @@ async function updateFindingStatus(env, account, id, code, chatType) {
     'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND store = ? AND id = ? AND deleted = 0'
   ).bind(account.id, 'findings', id).first();
   if (!row) return detailScreen(env, account, 'findings', id, chatType);
-  const data = parseRecordData(row); const now = nowISO();
-  data.status = label; data.trang_thai = label; data.updated_at = now;
-  await env.DB.prepare('UPDATE records SET data = ?, updated_at = ? WHERE account_id = ? AND store = ? AND id = ?')
-    .bind(JSON.stringify(data), now, account.id, 'findings', id).run();
+  const conflict=()=>detailScreen(env,account,'findings',id,chatType,'⚠️ Dữ liệu đã thay đổi. Kiểm tra lại trước khi đổi trạng thái.');
+  if (!Number.isFinite(Date.parse(row.updated_at)) || Date.parse(row.updated_at).toString(36)!==rev) return conflict();
+  const data=readProtectedBook(row.data);
+  data.status=label;
+  data.trang_thai=label;
+  const update=env.DB.prepare(`UPDATE records SET
+    data=json_set(?, '$.updated_at',(SELECT stamp FROM sync_clock WHERE account_id=?)),
+    updated_at=(SELECT stamp FROM sync_clock WHERE account_id=?)
+    WHERE account_id=? AND store='findings' AND id=? AND updated_at=? AND deleted=0`)
+    .bind(JSON.stringify(data),account.id,account.id,account.id,id,row.updated_at);
+  const [,result]=await env.DB.batch([syncClockStatement(env,account),update]);
+  if(!result.meta.changes) return conflict();
   await writeLog(env, account.id, 'telegram_finding_status', `${id}: ${label}`);
   return detailScreen(env, account, 'findings', id, chatType, `✅ Đã đổi trạng thái: <b>${esc(label)}</b>`);
 }
 // Cloud snapshots are standalone. References into a device or journal bucket
 // are not a substitute for the entries needed during a restore.
+class SnapshotError extends Error {}
 function validateSnapshotStore(store,rows){
   if(!Array.isArray(rows))throw Error('Kho '+store+' phải là danh sách.');
   const seen=new Set();
@@ -1018,14 +1076,18 @@ function validateSnapshotStore(store,rows){
     for(const [key,state] of Object.entries(states)){
       if(!/^[a-zA-Z0-9_-]{1,48}$/.test(key)||['__proto__','constructor','prototype'].includes(key)||
          state?.bookV2||state?.journalPack||!['accounts','vouchers','journalEntries'].every(k=>Array.isArray(state?.[k])))
-        throw Error('Sổ thiếu dữ liệu hoặc chỉ chứa tham chiếu. Hãy sao lưu riêng bằng R2 hoặc JSON trong Kế toán.');
+        throw new SnapshotError('Sổ thiếu dữ liệu hoặc chỉ chứa tham chiếu. Hãy sao lưu riêng bằng R2 hoặc JSON trong Kế toán.');
     }
   }
 }
 async function createSnapshotBackup(env, account, note) {
   const res = await env.DB.prepare(
-    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10000'
+    'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10001'
   ).bind(account.id).all();
+  const truncated = (res.results || []).length > 10000;
+  if (truncated) {
+    throw new SnapshotError('Dữ liệu vượt giới hạn snapshot Telegram (10.000 bản ghi) — từ chối tạo backup cắt cụt. Hãy sao lưu từ web AuditPro.');
+  }
   const dataObj = {};
   ALLOWED_STORES.forEach((s) => { dataObj[s] = []; });
   let recordCount = 0;
@@ -1041,10 +1103,6 @@ async function createSnapshotBackup(env, account, note) {
   const serialized = JSON.stringify(dataObj);
   const checksum = await sha256Hex(serialized);
   const now = nowISO();
-  const truncated = (res.results || []).length >= 10000;
-  if (truncated) {
-    throw new Error('Dữ liệu vượt giới hạn snapshot Telegram (10.000 bản ghi) — từ chối tạo backup cắt cụt. Hãy sao lưu từ web AuditPro.');
-  }
   const id = `bk_${now.replace(/[^0-9]/g, '').slice(0, 14)}_${checksum.slice(0, 8)}_${randomToken(4)}`;
   const r2Key = `backups/${account.id}/${id}.json`;
   await guardedBucketPut(env,r2Key, serialized, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
@@ -1072,9 +1130,18 @@ async function handleTelegramFile(env, account, msg, chatId) {
     return true;
   }
   const token = (env.TELEGRAM_BOT_TOKEN || '').trim();
-  const dl = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
-  if (!dl.ok) { await sendTelegramTo(env, chatId, `❌ Tải file lỗi HTTP ${dl.status}.`); return true; }
-  const buf = await dl.arrayBuffer();
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),20000);
+  let buf;
+  try {
+    const dl=await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`,{signal:controller.signal});
+    if(!dl.ok || Number(dl.headers.get('content-length'))>MAX_UPLOAD_BYTES) throw Error('download');
+    buf=await dl.arrayBuffer();
+    if(!buf.byteLength || buf.byteLength>MAX_UPLOAD_BYTES) throw Error('size');
+  } catch {
+    await sendTelegramTo(env,chatId,'❌ Chưa tải được tệp. Kiểm tra kết nối và giới hạn 10 MB rồi thử lại.');
+    return true;
+  } finally { clearTimeout(timer); }
   const caption = String(msg.caption || '').trim().slice(0, 500);
   const rawName = (doc && doc.file_name) || caption || 'bang-chung-telegram.jpg';
   const safeName = photo ? safeFileName(rawName).replace(/\.jpe?g$/i,'').slice(0,76)+'.jpg' : safeFileName(rawName);
@@ -1084,13 +1151,33 @@ async function handleTelegramFile(env, account, msg, chatId) {
     await sendTelegramTo(env, chatId, '❌ File bị từ chối: ' + esc(tgCheck.error));
     return true;
   }
-  const key = `evidence/${account.id}/telegram/${Date.now()}_${safeName}`;
-  await guardedBucketPut(env,key, buf, { httpMetadata: { contentType: tgCheck.contentType } });
-  const now = nowISO(); const id = `tgdoc_${Date.now()}_${randomToken(4)}`;
-  await createRecord(env, account, 'documents', {
-    id, title: rawName, name: rawName, r2_key: key, file_key: key, caption,
-    source: 'telegram', size: buf.byteLength, created_at: now, updated_at: now,
-  }, '');
+  const bytes=new Uint8Array(buf);
+  const sha=await sha256BytesHex(bytes);
+  const now=nowISO(), id='tgdoc_'+crypto.randomUUID();
+  const existing=await env.DB.prepare('SELECT key,category,ref_count FROM cloud_files WHERE account_id=? AND sha256=? LIMIT 1')
+    .bind(account.id,sha).first();
+  const key=existing?.key || `evidence/${account.id}/telegram/${crypto.randomUUID()}_${safeName}`;
+  const category=existing?.category || classifyR2Category(key,tgCheck.ext);
+  if(category==='backup' || (existing && (!existing.ref_count || !(await env.FILES.get(key))))) {
+    await sendTelegramTo(env,chatId,'Không thể liên kết tệp sao lưu hoặc tệp gốc bị thiếu. Hãy kiểm tra trên web.');
+    return true;
+  }
+  if(!existing) await guardedBucketPut(env,key,bytes,{httpMetadata:{contentType:tgCheck.contentType}});
+  const register=existing ? env.DB.prepare(
+    'UPDATE cloud_files SET ref_count=ref_count+1,updated_at=? WHERE account_id=? AND key=? AND sha256=? AND ref_count>0'
+  ).bind(now,account.id,key,sha) : registerFile(env,account,key,safeName,tgCheck.contentType,category,sha,bytes.length,now);
+  const documentData={id,title:rawName,name:safeName,r2_key:key,file_key:key,caption,sha256:sha,
+    source:'telegram',size:bytes.length,created_at:now};
+  // D1 ghi danh mục và chứng từ cùng giao dịch. Không liên kết khi một lần tải khác thắng.
+  const insert=recordInsert(env,account,'documents',documentData,'',{key,sha});
+  try {
+    const [,file,record]=await env.DB.batch([syncClockStatement(env,account),register,insert]);
+    if(!file.meta.changes || !record.meta.changes) throw Error('File registration conflict');
+  } catch(err) {
+    // Sau timeout D1 có thể đã commit. Chỉ dọn đối tượng riêng khi xác nhận chưa có tham chiếu.
+    if(!existing && !await env.DB.prepare('SELECT key FROM cloud_files WHERE key=?').bind(key).first()) await env.FILES.delete(key);
+    throw err;
+  }
   await writeLog(env, account.id, 'telegram_file_upload', `${key} (${buf.byteLength} bytes)`);
   await sendTelegramTo(env, chatId,
     `✅ Đã lưu bằng chứng vào tài khoản @${esc(account.username)}.\nFile: <b>${esc(shortText(rawName, 100))}</b>\nKey: <code>${esc(key)}</code>`,
@@ -1174,11 +1261,12 @@ async function loadAccountingSnapshot(env, account) {
   }
 
   function periodVat(rows) {
+    let transition8Count=0;
     const seenInv = new Set();
     const isCashMethodTg = m => vatPaymentKind(m)==='cash';
     const isBankMethodTg = m => ['bank','noncash'].includes(vatPaymentKind(m));
     const normSellerDayTg = (v) => {
-      const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').normalize('NFC').trim().toLowerCase().replace(/[\s.\-]/g, '');
       return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
     };
     let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0, pendingPayCount = 0, pendingPayVat = 0;
@@ -1194,6 +1282,7 @@ async function loadAccountingSnapshot(env, account) {
         invalidVoucherCount += 1;
         return;
       }
+      if (r===8 && v.docDate>='2026-12-25' && v.docDate<='2026-12-31' && ['Hóa đơn đầu vào','Hóa đơn đầu ra','Hàng bán bị trả lại','Giảm giá hàng bán','Hàng mua trả lại','Hàng mua bị trả lại','Giảm giá hàng mua'].includes(v.type)) transition8Count++;
       const saleAdj=['Hàng bán bị trả lại','Giảm giá hàng bán'].includes(v.type);
       const buyAdj=['Hàng mua trả lại','Hàng mua bị trả lại','Giảm giá hàng mua'].includes(v.type);
       if (!saleAdj&&!buyAdj&&v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
@@ -1211,8 +1300,8 @@ async function loadAccountingSnapshot(env, account) {
       const codeRaw = String(v.docNo || v.code || '').trim().toLowerCase().replace(/\s+/g, '');
       const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
       const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
-      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
-      const invKey = code ? (v.type + '|' + party + '|' + serial + '|' + code + '|' + String(v.docDate || '').slice(0, 4)) : '';
+      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').normalize('NFC').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const invKey = code ? (JSON.stringify([v.type,party,serial,code,v.docDate.slice(0,4)])) : '';
       if (invKey && seenInv.has(invKey)) {
         dupCount += 1;
         dupVat += vatAmt;
@@ -1250,9 +1339,9 @@ async function loadAccountingSnapshot(env, account) {
       }
     }
   
-    return {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount};
+    return {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount,transition8Count};
   }
-  const {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount}=periodVat(vouchers.filter(v=>!isIsoDateTg(v.docDate)||inPeriod(v.docDate)));
+  const {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount,transition8Count}=periodVat(vouchers.filter(v=>!isIsoDateTg(v.docDate)||inPeriod(v.docDate)));
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
@@ -1323,7 +1412,7 @@ async function loadAccountingSnapshot(env, account) {
     totalDebit: totalDebit/100,
     totalCredit: totalCredit/100,
     unbalancedCount,
-    invalidVoucherCount,
+    invalidVoucherCount,transition8Count,
     vatIn, vatOut,
     vatPayable: vatBalance > 0 ? vatBalance : 0,
     vatCredit: vatBalance < 0 ? -vatBalance : 0,
@@ -1337,6 +1426,9 @@ function accKeyboard() {
     [btn('📒 Tổng quan KT', 'accounting'), btn('🤖 Hỏi AI', 'ai_help')],
     menuRow(),
   ]};
+}
+function appendVatTransition(lines,s){
+  if(s.transition8Count)lines.push('⚠️ '+s.transition8Count+' hóa đơn 8% từ 25–31/12/2026. Đối chiếu ngày giao dịch, điều chỉnh và hiệu lực giảm thuế trước khi kê khai.');
 }
 async function accountingSummaryScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
@@ -1362,6 +1454,7 @@ async function accountingSummaryScreen(env, account) {
   ];
   if (!s.entryCount) lines.splice(4,3,'Chưa có bút toán đã ghi trong kỳ. Chưa đủ dữ liệu tính kết quả kinh doanh.');
   if(s.invalidEntryCount)lines.push('⚠️ '+s.invalidEntryCount+' bút toán sai ngày hoặc dòng hạch toán đã loại. Cần kiểm tra sổ.');
+  appendVatTransition(lines,s);
   if(s.invalidVoucherCount)lines.push('⚠️ '+s.invalidVoucherCount+' chứng từ không hợp lệ. Kiểm tra ngày, số tiền và thuế suất.');
   if(s.pendingPayCount)lines.push('⚠️ '+s.pendingPayCount+' hóa đơn chờ xác nhận thanh toán, VAT '+fmtVndTg(s.pendingPayVat));
   if (!s.entryCount && !s.voucherCount) return {text:[...lines.slice(0,5),...lines.slice(8)].join('\n'),keyboard:accKeyboard()};
@@ -1388,6 +1481,7 @@ async function accountingTaxScreen(env, account) {
     `• Chờ xác nhận thanh toán: ${s.pendingPayCount} HĐ · VAT ${fmtVndTg(s.pendingPayVat)}`,
     `• HĐ mua trả tiền mặt (kể cả gộp ngày): <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
   ];
+  appendVatTransition(lines,s);
   if(s.invalidVoucherCount)lines.push('⚠️ Đã loại '+s.invalidVoucherCount+' chứng từ không hợp lệ. Đối chiếu trước khi kê khai.');
   if (s.cashRiskItems.length) {
     lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
@@ -1548,6 +1642,9 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data === 'help') return helpScreen(env, chatType, account);
   if (data === 'link_help') return menuScreen(env, chatType, null);
   if (!account) return menuScreen(env, chatType, null);
+  const page=/^pg:([afd]):([0-9]{1,6}):(.*)$/.exec(data);
+  if(page)return listScreen(env,account,TG_CODE_STORE[page[1]],page[3],Number(page[2]));
+  if(/^bk:[0-9]{1,6}$/.test(data))return backupsScreen(env,account,'',Number(data.slice(3)));
   if (data === 'overview') return overviewScreen(env, account);
   if (data === 'accounting') return accountingSummaryScreen(env, account);
   if (data === 'acc_tax') return accountingTaxScreen(env, account);
@@ -1572,7 +1669,10 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data.startsWith('af:')) return listScreen(env, account, 'findings', data.slice(3));
   if (data.startsWith('fs:')) {
     const rest = data.slice(3); const sep = rest.indexOf(':');
-    return updateFindingStatus(env, account, rest.slice(sep + 1), rest.slice(0, sep), chatType);
+    const args=rest.slice(sep+1);
+    const cut=args.indexOf(':');
+    if(cut<1) return {text:'Nút cũ đã hết hiệu lực. Mở lại phát hiện.',keyboard:{inline_keyboard:[menuRow()]}};
+    return updateFindingStatus(env,account,args.slice(cut+1),rest.slice(0,sep),chatType,args.slice(0,cut));
   }
   if (data.startsWith('v:')) {
     const rest = data.slice(2); const sep = rest.indexOf(':');
@@ -1626,7 +1726,11 @@ async function processTelegramUpdate(request,env,update){
       const screen = await routeTelegramCallback(env, account, String(cq.data || ''), chatType);
       await editTelegramTo(env, chatId, cqMsg.message_id, screen.text, screen.keyboard);
     } catch (err) {
-      console.error('Telegram callback error:', err && err.stack ? err.stack : err);
+      if(err instanceof SnapshotError) {
+        await sendTelegramTo(env,chatId,'⚠️ '+esc(err.message));
+        return new Response('OK');
+      }
+      console.error('Telegram callback error',err?.name);
       await sendTelegramTo(env, chatId, '❌ Không thể xử lý thao tác lúc này. Vui lòng thử lại sau (mã: TG_CALLBACK_ERR).');
     }
     return new Response('OK');
@@ -1783,7 +1887,11 @@ async function processTelegramUpdate(request,env,update){
     else screen = menuScreen(env, chatType, account);
     await sendTelegramTo(env, chatId, screen.text, screen.keyboard);
   } catch (err) {
-    console.error('Telegram webhook error:', err && err.stack ? err.stack : err);
+    if(err instanceof SnapshotError) {
+      await sendTelegramTo(env,chatId,'⚠️ '+esc(err.message));
+      return new Response('OK');
+    }
+    console.error('Telegram webhook error',err?.name);
     await sendTelegramTo(env, chatId, '❌ Lỗi hệ thống tạm thời. Vui lòng thử lại sau (mã: TG_INTERNAL_ERR).');
   }
   return new Response('OK');
@@ -2716,10 +2824,12 @@ export default {
         if (cpwFails && Number(cpwFails.c) >= 10) {
           return jsonResp({ error: 'Nhập sai mật khẩu hiện tại quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
         }
-        const body = await readJson(request) || {};
+        const body = await readJson(request);
+        if (body?.__bodyTooLarge) return jsonResp({error:'Nội dung vượt giới hạn dung lượng.'},413,request,env);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonResp({error:'JSON không hợp lệ.'},400,request,env);
         const current = String(body.current_password || '');
         const next = String(body.new_password || '');
-        if (!validPassword(next)) return jsonResp({ error: 'Mật khẩu mới phải từ 8 ký tự.' }, 400, request, env);
+        if (!validPassword(next)) return jsonResp({ error: 'Mật khẩu mới phải từ 8 đến 128 ký tự.' }, 400, request, env);
         if (current === next) return jsonResp({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' }, 400, request, env);
         const full = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(account.id).first();
         if (!full || !(await verifyPassword(current, full))) {
@@ -2791,8 +2901,11 @@ export default {
         return jsonResp({ ok: sent }, sent ? 200 : 502, request, env);
       }
       if (request.method === 'POST' && path === '/api/telegram') {
-        const body = await readJson(request) || {};
-        const text = String(body.text || '').trim().slice(0, 4000);
+        const body = await readJson(request);
+        if (body?.__bodyTooLarge) return jsonResp({error:'Nội dung vượt giới hạn dung lượng.'},413,request,env);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonResp({error:'JSON không hợp lệ.'},400,request,env);
+        const text = String(body.text || '').trim();
+        if (text.length>4000) return jsonResp({ok:false,error:'Báo cáo quá 4.000 ký tự. Hãy chia nhỏ hoặc gửi tệp. Chưa gửi tin.'},400,request,env);
         if (!text) return jsonResp({ ok: false, error: 'Nội dung báo cáo trống.' }, 400, request, env);
         const links = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
           .bind(account.id).all();
@@ -2860,11 +2973,23 @@ export default {
           201, request, env);
       }
       if (request.method === 'GET' && path === '/api/backups') {
-        const res = await env.DB.prepare(
+        const cursor=url.searchParams.get('cursor');
+        let boundary=[];
+        if(cursor!==null){
+          try { boundary=JSON.parse(cursor); } catch { boundary=null; }
+          if(!Array.isArray(boundary)||boundary.length!==2||!boundary.every(x=>typeof x==='string'&&x.length>0&&x.length<=256))
+            return jsonResp({error:'Mốc phân trang không hợp lệ.'},400,request,env);
+        }
+        const res=await env.DB.prepare(
           `SELECT id, schema_version, checksum_sha256, record_count, note, created_at
-           FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 50`
-        ).bind(account.id).all();
-        return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
+           FROM backups WHERE delete_started=0 AND account_id = ?
+           ${cursor?'AND (created_at,id)<(?,?)':''}
+           ORDER BY created_at DESC,id DESC LIMIT 51`
+        ).bind(account.id,...boundary).all();
+        const backups=res.results.slice(0,50);
+        const more=res.results.length>50;
+        const last=backups.at(-1);
+        return jsonResp({ok:true,backups,has_more:more,next_cursor:more?JSON.stringify([last.created_at,last.id]):null},200,request,env);
       }
       if (request.method === 'DELETE' && (path === '/api/backups' || path.startsWith('/api/backup/'))) {
         const single = path !== '/api/backups';
@@ -2992,12 +3117,7 @@ export default {
           keys.add(key);
         }
         // A D1 batch commits its clock and records together. Concurrent batches get distinct cursors.
-        const clock=env.DB.prepare(`INSERT INTO sync_clock(account_id,stamp)
-          VALUES(?,max(?,coalesce((SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(updated_at),'+0.001 seconds')
-            FROM records WHERE account_id=?),'')))
-          ON CONFLICT(account_id) DO UPDATE SET stamp=max(excluded.stamp,
-            strftime('%Y-%m-%dT%H:%M:%fZ',sync_clock.stamp,'+0.001 seconds')) RETURNING stamp`)
-          .bind(account.id,nowISO(),account.id);
+        const clock=syncClockStatement(env,account);
         const stmts = [], conflicts = [];
         for (const it of items) {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
@@ -3144,10 +3264,12 @@ export default {
         const cat = classifyR2Category(`evidence/${account.id}/${name}`, check.ext);
         // SHA-256 deduplication: reuse existing object if identical content already stored
         const findFile = () => env.DB.prepare(
-          'SELECT key, size_bytes, ref_count FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
+          'SELECT key, size_bytes, ref_count, category FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
         ).bind(account.id, sha256).first();
         const linkExisting = async existing => {
           if(!existing?.ref_count)return jsonResp({error:'Tệp đang thay đổi, thử lại.'},409,request,env);
+          if(cat==='backup' && (existing.category!=='backup' || !existing.key.endsWith('_'+name)))
+            return jsonResp({error:'Nội dung trùng tệp khác mục đích hoặc hồ sơ. Chưa lưu bản sao kế toán.'},409,request,env);
           const headObj = (typeof env.FILES.head === 'function') ? await env.FILES.head(existing.key) : await env.FILES.get(existing.key);
           if (headObj) {
             const linked=await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count+1,updated_at=? WHERE key=? AND account_id=? AND ref_count>0 RETURNING ref_count')
@@ -3156,7 +3278,7 @@ export default {
             const nextRefs=linked.ref_count;
             const usage = await computeStorageUsage(env, account.id);
             await writeLog(env, account.id, 'file_dedup', `${existing.key} (ref=${nextRefs}, sha=${sha256.slice(0, 12)})`);
-            return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: cat, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
+            return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: existing.category, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
           }
           return jsonResp({error:'Thiếu tệp gốc trên R2. Hãy kiểm tra trước khi tạo liên kết mới.'},409,request,env);
         };
@@ -3175,11 +3297,7 @@ export default {
         const _rand = crypto.randomUUID().slice(0,8);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
-        const inserted=await env.DB.prepare(
-          `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
-           SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?
-           WHERE NOT EXISTS (SELECT 1 FROM cloud_files WHERE account_id=? AND sha256=?)`
-        ).bind(key, account.id, name, check.contentType, cat, sha256, bin.length, nowIso, nowIso,account.id,sha256).run();
+        const inserted=await registerFile(env,account,key,name,check.contentType,cat,sha256,bin.length,nowIso).run();
         if(!inserted.meta.changes){
           // Another request committed this content while our private object was uploading.
           await env.FILES.delete(key);
