@@ -4,9 +4,9 @@ async function overviewScreen(env, account) {
   ).bind(account.id).all();
   const counts = {}; let total = 0;
   for (const r of (res.results || [])) { counts[r.store] = r.c; total += r.c; }
-  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
+  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE delete_started=0 AND account_id = ?').bind(account.id).first();
   const last = await env.DB.prepare(
-    'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+    'SELECT id, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
   const s=await loadAccountingSnapshot(env,account);
   const ledger = s ? [
     '📒 <b>Kế toán trên Cloud</b> · '+esc(s.wsName)+' · '+esc(s.periodLabel),
@@ -117,7 +117,7 @@ async function detailScreen(env, account, store, id, chatType, prefix) {
 }
 async function backupsScreen(env, account, prefix) {
   const res = await env.DB.prepare(
-    'SELECT id, record_count, note, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 8'
+    'SELECT id, record_count, note, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 8'
   ).bind(account.id).all();
   const rows = res.results || []; const lines = [];
   if (prefix) lines.push(prefix, '');

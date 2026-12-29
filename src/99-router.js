@@ -1,3 +1,34 @@
+// D1 and R2 cannot share a transaction. Hide a claimed row before deleting its
+// object. A retry can finish an interrupted request after a five-minute lease.
+async function deleteBackupPair(env,accountId,row) {
+  const stamp = Date.now();
+  const args = [accountId,row.id,row.r2_key];
+  const match = ' WHERE account_id=? AND id=? AND r2_key=?';
+  const claim = await env.DB.prepare('UPDATE backups SET delete_started=?'+match+' AND delete_started<?')
+    .bind(stamp,...args,stamp-300000).run();
+  if (!claim.meta.changes) return false;
+  let confirmed = false;
+  try {
+    await env.FILES.delete(row.r2_key);
+    confirmed = true;
+    const done = await env.DB.prepare('DELETE FROM backups'+match+' AND delete_started=?')
+      .bind(...args,stamp).run();
+    if (!done.meta.changes) throw Error('Backup claim changed');
+    return true;
+  } catch (err) {
+    // A timeout may occur after R2 committed. Only republish a confirmed object.
+    let present = false;
+    if (!confirmed) {
+      try {
+        present = !!(env.FILES.head ? await env.FILES.head(row.r2_key) : await env.FILES.get(row.r2_key));
+      } catch { /* uncertain: leave hidden for retry */ }
+    }
+    await env.DB.prepare('UPDATE backups SET delete_started=?'+match+' AND delete_started=?')
+      .bind(present?0:-1,...args,stamp).run();
+    throw err;
+  }
+}
+
 
 function safeDecodePathParam(raw) {
   try { return decodeURIComponent(raw); } catch (_) { return null; }
@@ -44,6 +75,21 @@ export default {
         return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
       }
 
+      const probe=path.match(/^\/api\/journal-presence\/([a-zA-Z0-9_-]{1,48})$/);
+      if(probe&&request.method==='POST'){
+        if(readOnlyAccount(account))return jsonResp({error:'Chỉ đọc.'},403,request,env);
+        const {parts}=await readJson(request,4096)||{};
+        if(!Array.isArray(parts)||parts.length>42||parts.some(h=>typeof h!=='string'||!/^[a-f0-9]{64}$/.test(h)))
+          return jsonResp({error:'Danh mục không hợp lệ.'},400,request,env);
+        const missing=[];
+        for(const hash of parts){
+          try{await fetchJournalBlock(env,account,probe[1],hash);}
+          catch{missing.push(hash);}
+        }
+        return jsonResp({missing},200,request,env);
+      }
+      const block=path.match(/^\/api\/journal\/([a-zA-Z0-9_-]{1,48})\/([a-f0-9]{64})$/);
+      if(block)return await journalRoute(request,env,account,block[1],block[2]);
       const readOnly=readOnlyAccount(account);
       if(readOnly && !['GET','HEAD','OPTIONS'].includes(request.method) &&
           (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/backup/')||path.startsWith('/api/files/'))){
@@ -230,30 +276,44 @@ export default {
       if (request.method === 'GET' && path === '/api/backups') {
         const res = await env.DB.prepare(
           `SELECT id, schema_version, checksum_sha256, record_count, note, created_at
-           FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 50`
+           FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 50`
         ).bind(account.id).all();
         return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
       }
-      if (request.method === 'DELETE' && path.startsWith('/api/backup/')) {
-        const id = safeDecodePathParam(path.slice('/api/backup/'.length));
-        if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
-        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
-        if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
-        if (meta.r2_key) {
-          try { await env.FILES.delete(meta.r2_key); }
-          catch (_) { return jsonResp({code:'BACKUP_DELETE_FAILED',error:'Chưa xác nhận xóa tệp sao lưu. Vui lòng thử lại.'},503,request,env); }
+      if (request.method === 'DELETE' && (path === '/api/backups' || path.startsWith('/api/backup/'))) {
+        const single = path !== '/api/backups';
+        const id = single ? safeDecodePathParam(path.slice('/api/backup/'.length)) : null;
+        if (single && !id) return jsonResp({error:'ID bản sao lưu không hợp lệ.'},400,request,env);
+        // Snapshot IDs only. A backup created during this operation must survive.
+        const query = 'SELECT id,r2_key FROM backups WHERE account_id=?' +
+          (single ? ' AND id=?' : ' ORDER BY created_at,id');
+        const {results:rows} = await env.DB.prepare(query).bind(account.id,...(single?[id]:[])).all();
+        if (single && !rows.length) return jsonResp({error:'Không tìm thấy bản sao lưu trong tài khoản này.'},404,request,env);
+        let count = 0;
+        const stop = async (status,code,message) => {
+          await writeLog(env,account.id,'backup_delete_stopped',code+' '+count+'/'+rows.length);
+          return jsonResp({code,deleted_backups:count,error:message+' Đã xóa '+count+'/'+rows.length+' bản.'},status,request,env);
+        };
+        for (const row of rows) {
+          // A snapshot has no reliable period scope. Recheck every workspace before each file.
+          try {
+            if ((await lockedBooks(env.DB,account.id)).length)
+              return stop(409,'PERIOD_LOCKED','Còn kỳ đã khóa. Dừng xóa sao lưu.');
+          } catch {
+            return stop(409,'BOOK_UNREADABLE','Không xác minh được trạng thái khóa kỳ.');
+          }
+          if (row.r2_key !== 'backups/'+account.id+'/'+row.id+'.json')
+            return stop(409,'BACKUP_KEY_INVALID','Cần đối chiếu đường dẫn sao lưu.');
+          try {
+            const deleted = await deleteBackupPair(env,account.id,row);
+            if (!deleted) return stop(409,'BACKUP_CHANGED','Bản sao lưu đã thay đổi hoặc đang được xóa. Hãy tải lại.');
+          } catch {
+            return stop(503,'BACKUP_DELETE_FAILED','Chưa xác nhận xóa xong. Hãy tải lại và thử lại.');
+          }
+          count++;
         }
-        await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
-        await writeLog(env, account.id, 'backup_delete', id);
-        return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
-      }
-      if (request.method === 'DELETE' && path === '/api/backups') {
-        const res = await env.DB.prepare('SELECT id, r2_key FROM backups WHERE account_id = ?').bind(account.id).all();
-        const rows = res.results || [];
-        for (const row of rows) { if (row.r2_key) await env.FILES.delete(row.r2_key); }
-        await env.DB.prepare('DELETE FROM backups WHERE account_id = ?').bind(account.id).run();
-        await writeLog(env, account.id, 'backup_delete_all', String(rows.length));
-        return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
+        await writeLog(env,account.id,single?'backup_delete':'backup_delete_all',single?id:String(count));
+        return jsonResp(single?{ok:true,deleted_backup:id}:{ok:true,deleted_backups:count},200,request,env);
       }
       if (request.method === 'DELETE' && path === '/api/cloud-data') {
         if((await lockedBooks(env.DB,account.id)).length)return jsonResp({code:'PERIOD_LOCKED',error:'Còn kỳ đã khóa. Không thể xóa toàn bộ dữ liệu Cloud.'},409,request,env);
@@ -277,13 +337,24 @@ export default {
           }
           cursor = listed.truncated ? listed.cursor : undefined;
         } while (cursor);
+        // Only the explicit accounting purge may remove content-addressed journal blocks.
+        if(includeAccounting){
+          do{
+            const listed=await env.FILES.list({prefix:'journals/'+account.id+'/',limit:500});
+            if(!listed.objects.length)break;
+            const changed=await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
+            if(changed.n)return jsonResp({code:'PARTIAL_DELETE',error:'Có thay đổi từ máy khác. Dừng dọn nhật ký.'},409,request,env);
+            for(const obj of listed.objects){await env.FILES.delete(obj.key);deletedFiles++;}
+            if(!listed.truncated)break;
+          }while(true);
+        }
         await writeLog(env, account.id, 'cloud_data_delete', `${Number(cnt && cnt.n) || 0} records, ${deletedFiles} files, kept ${preservedAccounting} acct backups`);
         return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles, preserved_accounting_files: preservedAccounting }, 200, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/backup/')) {
         const id = safeDecodePathParam(path.slice('/api/backup/'.length));
         if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
-        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?')
+        const meta = await env.DB.prepare('SELECT * FROM backups WHERE delete_started=0 AND id = ? AND account_id = ?')
           .bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
         const obj = await env.FILES.get(meta.r2_key);
@@ -322,7 +393,12 @@ export default {
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
           if(new TextEncoder().encode(JSON.stringify(it.data||{})).length>1950000)
             return jsonResp({code:'RECORD_TOO_LARGE',error:'Bản ghi '+String(it.id).slice(0,80)+' quá lớn cho D1. Chưa ghi gói này.'},413,request,env);
-          const revisionAllowed=await checkLockRevision(env.DB,account,it);
+          try{
+            if(!await checkJournalPack(env,account,it))throw Error('Invalid book');
+          }catch{
+            return jsonResp({code:'INVALID_JOURNAL',error:'Thiếu phần nhật ký, sai mã kiểm tra, trùng hoặc lệch bút toán. Chưa ghi gói.'},409,request,env);
+          }
+          const revisionAllowed=await checkLockRevision(env.DB,account,it,env);
           if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
           if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Kỳ đã khóa. Không thể thay đổi chứng từ, bút toán hoặc biên bản khi chưa mở khóa có lý do.'},409,request,env);
           keys.add(key);
@@ -551,7 +627,7 @@ export default {
         const meta = await env.DB.prepare(
           'SELECT sha256, size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
         ).bind(key, account.id).first();
-        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256)){
+        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256,env)){
           return jsonResp({code:'PERIOD_LOCKED',error:'Tệp thuộc kỳ đã khóa hoặc chưa xác định được kỳ khi đang có sổ khóa. Kiểm tra liên kết chứng từ.'},409,request,env);
         }
         const changed=meta?await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count-1,updated_at=? WHERE key=? AND account_id=? AND ref_count>1 RETURNING ref_count')

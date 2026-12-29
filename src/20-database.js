@@ -62,6 +62,14 @@ async function ensureSchema(env) {
       } else if (!backupCols.includes('account_id')) {
         await env.DB.prepare("ALTER TABLE backups ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy'").run();
       }
+      if (!backupCols.includes('delete_started')) {
+        try {
+          await env.DB.prepare('ALTER TABLE backups ADD COLUMN delete_started INTEGER NOT NULL DEFAULT 0').run();
+        } catch (err) {
+          // Concurrent Worker cold starts may have already migrated this table.
+          if (!(await tableColumns(env,'backups')).includes('delete_started')) throw err;
+        }
+      }
 
       const logCols = await tableColumns(env, 'sync_log');
       if (!logCols.length) {
@@ -132,7 +140,7 @@ async function sha256BytesHex(bin) {
 function classifyR2Category(key, ext) {
   const k = String(key || '').toLowerCase();
   const e = String(ext || '').toLowerCase();
-  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
+  if (k.startsWith('journals/') || k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
   if (['.pdf', '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'].includes(e)) return 'docs';
   return 'evidence';
 }
@@ -168,7 +176,7 @@ async function computeStorageUsage(env, accountId) {
     }
   } catch (_) { console.warn('[AuditPro] storageEstimate'); }
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
-  for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`]) {
+  for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`, `journals/${accountId}/`]) {
     let cursor;
     let pages = 0;
     do {
@@ -198,7 +206,7 @@ async function computeStorageUsage(env, accountId) {
     const rc = await env.DB.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) AS b FROM records WHERE account_id = ?').bind(accountId).first();
     recCount = Number(rc && rc.c) || 0;
     approxD1Bytes += Number(rc && rc.b) || 0;
-    const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(accountId).first();
+    const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE delete_started=0 AND account_id = ?').bind(accountId).first();
     bakCount = Number(bc && bc.c) || 0;
     approxD1Bytes += bakCount * 512;
   } catch (err) { console.error('D1 usage unavailable'); throw err; }
