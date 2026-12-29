@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.37', async () => {
+test('health trả phiên bản 2.4.38', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.37');
+  assert.equal(r.data.version, '2.4.38');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -1201,4 +1201,42 @@ test('G12 khóa chính sách TNDN theo năm, giữ năm khác được phép ch�
  assert.equal(first.data.upserted,1);
  assert.equal((await push({2026:{prevYearRevenue:0}},first.data.server_time)).data.code,'PERIOD_LOCKED');
  assert.equal((await push({2026:{prevYearRevenue:2000000000},2027:{prevYearRevenue:0}},first.data.server_time)).data.upserted,1);
+});
+test('Backup refuses malformed stores, missing or duplicate IDs and partial journals without publishing',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ for(const bad of [{documents:{}},{audits:[{}]},{logs:[{id:'X'},{id:'X'}]},
+    {app_state:[{id:'accounting_state_ws_A',state:{journalPack:{}}}]}]){
+  const r=await h.call('POST','/api/backup',{token,body:{data:{audits:[],findings:[],...bad}}});
+  assert.equal(r.status,400);
+ }
+ assert.equal(h.FILES._map.size,0);
+ assert.equal((await h.call('GET','/api/backups',{token})).data.backups.length,0);
+});
+test('Backup verifies the account path before reading even if D1 metadata is wrong',async()=>{
+ const h=await backupFixture(1);
+ h.DB._db.exec("UPDATE backups SET r2_key='backups/other/1.json'");
+ let reads=0;
+ h.FILES.get=async()=>{reads++;return null};
+ await h.call('GET','/api/backup/'+h.ids[0]);
+ assert.equal(reads,0);
+});
+test('Backup from Telegram refuses damaged JSON and incomplete ledgers',async()=>{
+ const h=createHarness(),{user}=await h.bootstrapAndLogin();
+ for(const raw of ['{','{"state":{"journalPack":{"parts":[]}}}']){
+  h.DB.prepare("INSERT OR REPLACE INTO records(account_id,store,id,data,updated_at) VALUES(?,'app_state','accounting_state_ws_A',?,?)").bind(user.id,raw,new Date().toISOString()).run();
+  await assert.rejects(helpers.routeTelegramCallback(h.env,user,'backup_now','private'));
+ }
+ assert.equal(h.FILES._map.size,0);
+});
+test('Backup: complete workspace and scan survive upload and readback',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const data={audits:[{id:'A'}],findings:[],app_state:[
+   {id:'accounting_state_v1',data:{states:{default:{accounts:[],vouchers:[],journalEntries:[]}}}},
+   {id:'smart_scan_queue_v1',data:{queue:{records:[{id:'D'}]}}}]};
+ const saved=await h.call('POST','/api/backup',{token,body:{data}});
+ assert.equal(saved.status,201);assert.equal(saved.data.record_count,3);
+ const loaded=await h.call('GET','/api/backup/'+saved.data.id,{token});
+ assert.equal(loaded.status,200);
+ assert.deepEqual(loaded.data.data.app_state,data.app_state);
+ assert.equal(loaded.data.checksum_sha256,saved.data.checksum_sha256);
 });
