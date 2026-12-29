@@ -1,3 +1,5 @@
+import {checkRules} from '../audit-rules.mjs';
+checkRules('BE');
 // Required sources must survive partial uploads. A new numbered module is still
 // discovered automatically. Add it here when other modules depend on it.
 import {readFileSync,readdirSync,renameSync,writeFileSync,existsSync,unlinkSync} from 'node:fs';
