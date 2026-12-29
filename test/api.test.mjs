@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.32', async () => {
+test('health trả phiên bản 2.4.35', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.32');
+  assert.equal(r.data.version, '2.4.35');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -1024,4 +1024,165 @@ for(const [name,patch] of [
  assert.equal(bad.status,409);assert.equal(bad.data.code,'PERIOD_LOCKED');
  const next=await push({...state,vouchers:[{id:'new',docDate:'2027-01-01'}]},first.data.server_time);
  assert.equal(next.data.upserted,1);
+});
+
+test('56 Telegram giữ phần lẻ như sổ',async()=>{
+ const {s,summary}=await snapshot40([txn40(100.49,100.49)]);
+ assert.equal(s.profit,100.49);assert.match(summary,/100,49đ/);
+});
+test('56 Telegram loại 623 khỏi chi phí đã thực hiện',async()=>{
+ const t=txn40(300,300);t.lines[0].account='623';t.lines[1].account='331';
+ assert.equal((await snapshot40([t])).s.expenses,0);
+});
+test('56 Telegram từ chối dòng rỗng lẫn trong bút toán',async()=>{
+ const t=txn40(12,12);t.lines.push({account:'1111',debit:0,credit:0});
+ assert.equal((await snapshot40([t])).s.invalidEntryCount,1);
+});
+test('56 Telegram đọc đúng giá thành cũ bị gắn cờ kết chuyển',async()=>{
+ const t=txn40(150,150);t.isClosing=true;t.lines[0].account='632';t.lines[1].account='154';
+ const {s}=await snapshot40([t]);assert.equal(s.profit,-150);
+});
+
+test('Journal blocks • checksum, missing, duplicate, locked edits, stale clients and Telegram',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const upload=async(rows)=>{
+   const hash=await helpers.sha256Hex(JSON.stringify(rows));
+   const r=await h.call('POST','/api/journal/default/'+hash,{token,body:{rows}});
+   assert.equal(r.status,200,r.text);
+   return hash;
+ };
+ const entry={...txn40(111,111),id:'je1',code:'A'};
+ const hash=await upload([entry]);
+ const push=(parts,base='',locks=['2026-12'],count=1)=>h.call('POST','/api/sync/push',{token,body:{items:[
+   {store:'app_state',id:'accounting_state_ws_default',base_updated_at:base,data:{workspaceId:'default',state:{
+    accounts:[{code:'1121'},{code:'511'}],vouchers:[],lockedPeriods:locks,
+    journalPack:{version:1,parts,count,ws:'default'}
+   }}}
+ ]}});
+ assert.equal((await push(['0'.repeat(64)])).status,409);
+ assert.equal((await push([hash,hash])).status,409);
+ assert.equal((await push([hash],'',[],2)).status,409);
+ assert.equal((await push([await upload([entry,entry])],'',[],2)).status,409);
+ assert.equal((await push([await upload([{...entry,...txn40(111,110)}])])).status,409);
+ const first=await push([hash]);assert.equal(first.data.upserted,1,first.text);
+ const stamp=first.data.server_time;
+ const edited=await upload([{...entry,...txn40(222,222)}]);
+ assert.equal((await push([edited],stamp)).data.code,'PERIOD_LOCKED');
+ assert.equal((await push([edited],stamp,[])).data.code,'PERIOD_LOCKED');
+ assert.equal((await push([hash])).data.conflicts.length,1);
+ await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_v1',data:{states:{},activeWorkspaceId:'default'}}]}});
+ assert.equal((await helpers.loadAccountingSnapshot(h.env,user)).totalDebit,111);
+ assert.equal((await h.call('GET','/api/journal/other/'+hash,{token})).status,409);
+ h.FILES._map.get('journals/'+user.id+'/default/'+hash).body='[]';
+ assert.equal(await helpers.loadAccountingSnapshot(h.env,user),null);
+ assert.equal((await push([hash],stamp)).status,409);
+});
+
+test('Journal storage • account isolation, retry and explicit purge',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const rows=[{...txn40(10,10),id:'demo'}],hash=await helpers.sha256Hex(JSON.stringify(rows));
+ const probe=()=>h.call('POST','/api/journal-presence/default',{token,body:{parts:[hash]}});
+ assert.deepEqual((await probe()).data.missing,[hash]);
+ await h.call('POST','/api/journal/default/'+hash,{token,body:{rows}});
+ assert.deepEqual((await probe()).data.missing,[]);
+ await h.FILES.put('journals/other/default/'+hash,'[]');
+ const usage=await h.call('GET','/api/storage/usage',{token});
+ assert.equal(usage.data.usage.r2.backup_bytes,Buffer.byteLength(JSON.stringify(rows)));
+ await h.call('DELETE','/api/cloud-data',{token});
+ assert.ok(h.FILES._map.has('journals/'+user.id+'/default/'+hash));
+ await h.call('DELETE','/api/cloud-data?includeAccounting=1',{token});
+ assert.deepEqual([...h.FILES._map.keys()],['journals/other/default/'+hash]);
+});
+
+async function backupFixture(n=3){
+  const h=createHarness(),{token}=await h.bootstrapAndLogin();
+  const call=(method,path='/api/backups',body)=>h.call(method,path,{token,body});
+  const add=async()=>{
+    const r=await call('POST','/api/backup',{audits:[],findings:[]});
+    assert.equal(r.status,201);
+    return r.data.id;
+  };
+  const lock=async()=>assert.equal((await call('POST','/api/sync/push',{items:[
+    {store:'app_state',id:'accounting_state_ws_A',data:{state:{lockedPeriods:['2026-12']}}}
+  ]})).status,200);
+  const ids=[];
+  while(ids.length<n)ids.push(await add());
+  return {...h,call,add,lock,ids,list:async()=>(await call('GET')).data.backups.map(b=>b.id)};
+}
+test('Backup: locked account blocks both DELETE routes',async()=>{
+  const h=await backupFixture();
+  await h.lock();
+  for(const path of ['/api/backups','/api/backup/'+h.ids[0]]){
+    const r=await h.call('DELETE',path);
+    assert.equal(r.status,409);
+    assert.equal(r.data.code,'PERIOD_LOCKED');
+  }
+  assert.equal((await h.list()).length,3);
+  assert.equal(h.FILES._map.size,3);
+});
+test('Backup: R2 failure on second file preserves exactly two usable entries',async()=>{
+  const h=await backupFixture(),del=h.FILES.delete;
+  let calls=0;
+  h.FILES.delete=async k=>{if(++calls===2)throw Error('offline');await del(k)};
+  const r=await h.call('DELETE');
+  const left=await h.list();
+  assert.equal(left.length,2);
+  assert.equal(r.status,503);
+  assert.equal(r.data.deleted_backups,1);
+  for(const id of left)assert.equal((await h.call('GET','/api/backup/'+id)).status,200);
+  assert.equal((await h.call('DELETE')).data.deleted_backups,2);
+  assert.equal((await h.call('DELETE')).data.deleted_backups,0);
+  assert.equal(h.FILES._map.size,0);
+});
+test('Backup: D1 finalization failure hides lost file, retry completes',async()=>{
+  const h=await backupFixture(1);
+  h.DB._db.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON backups BEGIN SELECT RAISE(ABORT,'D1 failure'); END");
+  assert.equal((await h.call('DELETE')).status,503);
+  assert.equal(h.FILES._map.size,0);
+  assert.deepEqual(await h.list(),[]);
+  assert.equal((await h.call('GET','/api/backup/'+h.ids[0])).status,404);
+  h.DB._db.exec('DROP TRIGGER fail_delete');
+  assert.equal((await h.call('DELETE')).data.deleted_backups,1);
+  assert.equal((await h.DB.prepare('SELECT COUNT(*) n FROM backups').first()).n,0);
+});
+test('Backup: lock acquired mid-batch stops the next file',async()=>{
+  const h=await backupFixture(),del=h.FILES.delete;
+  h.FILES.delete=async k=>{await del(k);await h.lock()};
+  const r=await h.call('DELETE');
+  assert.equal(r.data.code,'PERIOD_LOCKED');
+  assert.equal(r.data.deleted_backups,1);
+  assert.equal((await h.list()).length,2);
+  assert.equal(h.FILES._map.size,2);
+});
+test('Backup: snapshot preserves new backup, concurrent DELETE cannot claim same row',async()=>{
+  const h=await backupFixture(1),del=h.FILES.delete;
+  let added,others;
+  h.FILES.delete=async k=>{
+    others=await Promise.all(Array.from({length:12},()=>h.call('DELETE','/api/backup/'+h.ids[0])));
+    added=await h.add();
+    await del(k);
+  };
+  assert.equal((await h.call('DELETE')).data.deleted_backups,1);
+  assert.ok(others.every(r=>r.status===409));
+  assert.deepEqual(await h.list(),[added]);
+  assert.equal((await h.call('GET','/api/backup/'+added)).status,200);
+});
+test('Backup: timeout after R2 deletion never republishes missing file',async()=>{
+  const h=await backupFixture(1),del=h.FILES.delete;
+  h.FILES.delete=async k=>{await del(k);throw Error('timeout')};
+  assert.equal((await h.call('DELETE')).status,503);
+  assert.deepEqual(await h.list(),[]);
+  h.FILES.delete=del;
+  assert.equal((await h.call('DELETE')).data.deleted_backups,1);
+});
+test('Backup: migrate old catalog without losing entries, reject wrong account key',async()=>{
+  const h=await backupFixture(1);
+  h.DB._db.exec('ALTER TABLE backups DROP COLUMN delete_started');
+  h.env.DB={...h.DB};
+  assert.deepEqual(await h.list(),h.ids);
+  assert.equal((await h.call('GET','/api/backup/'+h.ids[0])).status,200);
+  h.DB._db.exec("UPDATE backups SET r2_key='backups/foreign/other.json'");
+  assert.equal((await h.call('DELETE')).data.code,'BACKUP_KEY_INVALID');
+  assert.equal(h.FILES._map.size,1);
+  assert.deepEqual(await h.list(),h.ids);
 });
