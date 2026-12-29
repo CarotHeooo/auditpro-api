@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.35 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.37 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.35';
+const VERSION = '2.4.37';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -1112,23 +1112,29 @@ async function loadAccountingSnapshot(env, account) {
   }
 
   // Canonical stored values only. Localized numbers are parsed at import.
+  function vatCategory(v) {
+    const code=String(v.vatCode||'').trim().toUpperCase();
+    const rate=typeof v.vatRate==='string'?v.vatRate.trim().toUpperCase():'';
+    return ['KCT','KKKNT'].includes(code)?code:['KCT','KKKNT'].includes(rate)?rate:'';
+  }
   function vatDataError(v) {
     const present=x=>x!=null && x!=='';
     const numeric=x=>typeof x==='number'||(typeof x==='string' && /^\d+(?:\.\d+)?$/.test(x.trim()));
     const money=x=>numeric(x)&&Number.isSafeInteger(Number(x))&&Number(x)>=0&&Number(x)<=9e13;
     if (!money(v.amount)||Number(v.amount)===0) return 'Số tiền phải là số nguyên đồng dương trong giới hạn lưu trữ.';
     if ([v.vatAmount,v.amountExVat].some(x=>present(x)&&!money(x))) return 'Tiền hàng và VAT phải là số nguyên đồng không âm.';
-    const _vrStr = present(v.vatRate) ? String(v.vatRate).trim().toUpperCase() : '';
-    const _isExemptVr = _vrStr === 'KCT' || _vrStr === 'KKKNT';
-    if (present(v.vatRate)&&!_isExemptVr&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const category=vatCategory(v);
+    const coded=category&&typeof v.vatRate==='string'&&v.vatRate.trim().toUpperCase()===category;
+    if (present(v.vatRate)&&!coded&&(!numeric(v.vatRate)||Number(v.vatRate)<0||Number(v.vatRate)>100)) return 'Thuế suất không hợp lệ.';
+    const rate=coded?0:Number(v.vatRate||0);
+    if(category&&rate!==0||rate===0&&Number(v.vatAmount)>0)return 'Mã miễn kê khai, 0% hoặc thiếu thuế suất không khớp tiền thuế.';
     const flags=[v.vatIncluded,v.amountIncludesVat].filter(x=>x!=null);
     if (flags.some(x=>typeof x!=='boolean')||new Set(flags).size>1) return 'Cần xác nhận giá đã gồm hay chưa gồm VAT.';
     const amt=Number(v.amount), net=Number(v.amountExVat), tax=Number(v.vatAmount);
     if (present(v.vatAmount)&&tax>amt) return 'Thuế GTGT vượt số tiền chứng từ.';
     if (present(v.amountExVat)) {
       const excluded=flags[0]===false;
-      const _vrNum=_isExemptVr?0:Number(v.vatRate||0);
-      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*_vrNum/100));
+      const expected=excluded?net:net+(present(v.vatAmount)?tax:Math.round(net*rate/100));
       const reason=typeof v.vatMismatchReason==='string' && v.vatMismatchReason.trim();
       if (!reason && (excluded||present(v.vatAmount)||present(v.vatRate)) && expected!==amt)
         return 'Tiền chưa VAT và thuế không khớp số tiền chứng từ.';
@@ -1203,7 +1209,7 @@ async function loadAccountingSnapshot(env, account) {
     for(const {v,amt,pay,vatAmt} of validInputsForAgg){
       const cash=isCashMethodTg(pay),dayTotal=dayCashTotals.get(normSellerDayTg(v))||0;
       const grouped=cash&&dayTotal>=5000000;
-      if(isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
+      if(!vatAmt||isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
       const id=v.code||v.docNo||v.id;
       if(cash){
         cashRiskCount++;vatAtRisk+=vatAmt;
@@ -2243,6 +2249,13 @@ function protectedRows(book,months) {
     if(amounts.some(x=>x!==0))result.push(JSON.stringify([group,id,...amounts]));
   }
   opening('VAT','',book.openingVatCredit);
+  // Annual CIT inputs affect each month in the same financial year.
+  for(const year of new Set([...months].map(m=>m.slice(0,4)))){
+    const tax=book.taxPolicy||{};
+    const p=tax.byYear?.[year]??tax;
+    if([p.prevRevenueYear,p.prevYearRevenue,p.citRateOverride,p.citRatePct].every(v=>v==null))continue;
+    result.push(JSON.stringify(['CIT',year,p.prevRevenueYear,p.prevYearRevenue,p.citRateOverride,p.citRatePct]));
+  }
   for(const a of book.accounts??[])opening('account',a.code,a.openD,a.openC);
   for(const i of book.inventoryItems??[])opening('inventory',i.id??i.code,i.openQty,i.openVal);
   for(const group of ['journalEntries','vouchers','inventoryTxns','bankStatements','payrollRows']){
