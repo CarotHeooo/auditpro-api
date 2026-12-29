@@ -1,12 +1,12 @@
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.32 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.35 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.32';
+const VERSION = '2.4.35';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -196,6 +196,14 @@ async function ensureSchema(env) {
       } else if (!backupCols.includes('account_id')) {
         await env.DB.prepare("ALTER TABLE backups ADD COLUMN account_id TEXT NOT NULL DEFAULT 'legacy'").run();
       }
+      if (!backupCols.includes('delete_started')) {
+        try {
+          await env.DB.prepare('ALTER TABLE backups ADD COLUMN delete_started INTEGER NOT NULL DEFAULT 0').run();
+        } catch (err) {
+          // Concurrent Worker cold starts may have already migrated this table.
+          if (!(await tableColumns(env,'backups')).includes('delete_started')) throw err;
+        }
+      }
 
       const logCols = await tableColumns(env, 'sync_log');
       if (!logCols.length) {
@@ -266,7 +274,7 @@ async function sha256BytesHex(bin) {
 function classifyR2Category(key, ext) {
   const k = String(key || '').toLowerCase();
   const e = String(ext || '').toLowerCase();
-  if (k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
+  if (k.startsWith('journals/') || k.startsWith('backups/') || k.includes('accounting-pro/') || /(?:^|[/_])accounting_[\w-]+\.json$/i.test(k)) return 'backup';
   if (['.pdf', '.xlsx', '.xls', '.csv', '.xml', '.doc', '.docx', '.txt', '.json'].includes(e)) return 'docs';
   return 'evidence';
 }
@@ -302,7 +310,7 @@ async function computeStorageUsage(env, accountId) {
     }
   } catch (_) { console.warn('[AuditPro] storageEstimate'); }
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
-  for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`]) {
+  for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`, `journals/${accountId}/`]) {
     let cursor;
     let pages = 0;
     do {
@@ -332,7 +340,7 @@ async function computeStorageUsage(env, accountId) {
     const rc = await env.DB.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) AS b FROM records WHERE account_id = ?').bind(accountId).first();
     recCount = Number(rc && rc.c) || 0;
     approxD1Bytes += Number(rc && rc.b) || 0;
-    const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(accountId).first();
+    const bc = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE delete_started=0 AND account_id = ?').bind(accountId).first();
     bakCount = Number(bc && bc.c) || 0;
     approxD1Bytes += bakCount * 512;
   } catch (err) { console.error('D1 usage unavailable'); throw err; }
@@ -772,9 +780,9 @@ async function overviewScreen(env, account) {
   ).bind(account.id).all();
   const counts = {}; let total = 0;
   for (const r of (res.results || [])) { counts[r.store] = r.c; total += r.c; }
-  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE account_id = ?').bind(account.id).first();
+  const b = await env.DB.prepare('SELECT COUNT(*) AS c FROM backups WHERE delete_started=0 AND account_id = ?').bind(account.id).first();
   const last = await env.DB.prepare(
-    'SELECT id, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
+    'SELECT id, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 1').bind(account.id).first();
   const s=await loadAccountingSnapshot(env,account);
   const ledger = s ? [
     '📒 <b>Kế toán trên Cloud</b> · '+esc(s.wsName)+' · '+esc(s.periodLabel),
@@ -885,7 +893,7 @@ async function detailScreen(env, account, store, id, chatType, prefix) {
 }
 async function backupsScreen(env, account, prefix) {
   const res = await env.DB.prepare(
-    'SELECT id, record_count, note, created_at FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 8'
+    'SELECT id, record_count, note, created_at FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 8'
   ).bind(account.id).all();
   const rows = res.results || []; const lines = [];
   if (prefix) lines.push(prefix, '');
@@ -1061,8 +1069,8 @@ async function handleTelegramFile(env, account, msg, chatId) {
 }
 
 function fmtVndTg(n) {
-  const v = Math.round(Number(n) || 0);
-  return v.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.') + 'đ';
+  const value=Number(n);
+  return Number.isFinite(value)?value.toLocaleString('vi-VN',{maximumFractionDigits:2})+'đ':'Chưa xác định';
 }
 function isIsoDateTg(s) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10)===s;
@@ -1212,35 +1220,44 @@ async function loadAccountingSnapshot(env, account) {
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
+  const accounts=Array.isArray(st.accounts)?new Set(st.accounts.map(a=>String(a?.code))):null;
   function validLine(l){
     if([l?.debit,l?.credit].some(v=>v!=null&&v!==''&&
       (!['number','string'].includes(typeof v)||!/^\d+(?:\.\d{1,2})?$/.test(String(v).trim())||!Number.isSafeInteger(Math.round(Number(v)*100)))))return false;
     const d=Number(l?.debit??0),c=Number(l?.credit??0);
-    return !!String(l?.account||'').trim() && [d,c].every(x=>Number.isFinite(x)&&x>=0) && !(d&&c);
+    const code=String(l?.account||'').trim();
+    return !!code && (!accounts||accounts.has(code)) && [d,c].every(x=>Number.isFinite(x)&&x>=0&&x<=9e13) && (d>0)!==(c>0);
   }
-  entries.forEach((e) => {
+  function countJournal(e){
     if(!isIsoDateTg(e.date)){invalidEntryCount++;return;}
     if (!inPeriod(e.date)) return;
     const lines = Array.isArray(e.lines) ? e.lines : [];
     if(lines.length<2||!lines.every(validLine)||!lines.some(l=>Number(l.debit)>0||Number(l.credit)>0)){
       invalidEntryCount++;return;
     }
+    const has=prefix=>lines.some(l=>String(l.account).trim().startsWith(prefix));
+    const closing=has('911')||(e.isClosing===true&&!(has('154')&&has('632')));
+    let dSum=0,cSum=0,income=0,cost=0;
+    for(const ln of lines){
+      const acc=String(ln.account).trim();
+      const d=Math.round(Number(ln.debit||0)*100),c=Math.round(Number(ln.credit||0)*100);
+      dSum+=d;cSum+=c;
+      if(closing)continue;
+      if(/^[57]/.test(acc))income+=c-d;
+      if(/^[68]/.test(acc)&&!/^(621|622|623|627)/.test(acc))cost+=d-c;
+    }
+    if(![totalDebit+dSum,totalCredit+cSum].every(Number.isSafeInteger)){invalidEntryCount++;return;}
     entryCount++;
-    const closing = e.isClosing===true || lines.some(ln=>String(ln?.account||'').startsWith('911'));
-    let dSum = 0, cSum = 0;
-    lines.forEach((ln) => {
-      const acc = String((ln && ln.account) || '').trim();
-      const d = Number((ln && ln.debit) || 0) || 0;
-      const c = Number((ln && ln.credit) || 0) || 0;
-      dSum += d; cSum += c;
-      if (!closing) {
-        if (acc.startsWith('5') || acc.startsWith('7')) revenue += (c - d);
-        if ((acc.startsWith('6') && !acc.startsWith('621') && !acc.startsWith('622') && !acc.startsWith('627')) || acc.startsWith('8')) expenses += (d - c);
-      }
-    });
-    totalDebit += Math.round(dSum*100); totalCredit += Math.round(cSum*100);
-    if (Math.round(dSum*100)!==Math.round(cSum*100)) unbalancedCount += 1;
-  });
+    totalDebit+=dSum;totalCredit+=cSum;
+    if(dSum!==cSum)unbalancedCount++;
+    revenue+=income;expenses+=cost;
+  }
+  if(st.journalPack){
+    try{
+      for await(const page of journalPages(env,account,activeWsId,st))
+        for(const e of page)if(e&&!e.voided&&(!e.status||e.status==='posted'))countJournal(e);
+    }catch{return null;}
+  }else entries.forEach(countJournal);
 
   // Cùng quy tắc kết chuyển với web (computeVatCarryForward).
   let openingVatCredit = Math.max(0, Math.round(Number(st.openingVatCredit) || 0));
@@ -1264,9 +1281,9 @@ async function loadAccountingSnapshot(env, account) {
     updatedAt: String(dedicated?.updated_at || row.updated_at || parsed.updated_at || ''),
     voucherCount: vouchers.filter(v=>inPeriod(v.docDate)).length,
     entryCount, invalidEntryCount,
-    revenue: Math.round(revenue),
-    expenses: Math.round(expenses),
-    profit: Math.round(revenue - expenses),
+    revenue: revenue/100,
+    expenses: expenses/100,
+    profit: (revenue-expenses)/100,
     totalDebit: totalDebit/100,
     totalCredit: totalCredit/100,
     unbalancedCount,
@@ -1400,9 +1417,9 @@ async function aiScreen(env, account, question) {
       if (titles.length) ctxLines.push(`${store} gần nhất: ` + titles.join(' | '));
     }
     const accSnap = await loadAccountingSnapshot(env, account);
-    if (accSnap) {
+    if (accSnap && !accSnap.invalidEntryCount && !accSnap.unbalancedCount && !accSnap.invalidVoucherCount) {
       ctxLines.push(
-        `Kế toán (${accSnap.wsName}, ${accSnap.regime}, kỳ ${accSnap.periodLabel}): ` +
+        `Kế toán (D1/R2 lúc ${accSnap.updatedAt}, ${accSnap.wsName}, ${accSnap.regime}, kỳ ${accSnap.periodLabel}): ` +
         `${accSnap.voucherCount} CT, ${accSnap.entryCount} BT, ` +
         `DT=${fmtVndTg(accSnap.revenue)}, CP=${fmtVndTg(accSnap.expenses)}, LN=${fmtVndTg(accSnap.profit)}, ` +
         `VAT vào=${fmtVndTg(accSnap.vatIn)}, VAT ra=${fmtVndTg(accSnap.vatOut)}, ` +
@@ -1412,6 +1429,9 @@ async function aiScreen(env, account, question) {
       );
     }
   } catch (_) { console.warn('[AuditPro] accountingNotification'); }
+  const source=ctxLines.find(x=>x.startsWith('Kế toán (D1/R2'));
+  if(!source&&/kế toán|doanh thu|lợi nhuận|tiền mặt|sổ cái|số dư|công nợ|thuế|bút toán|hóa đơn|hoá đơn|bctc|vat/i.test(q))
+    return {text:'Chưa xác minh được sổ Cloud. Đồng bộ và kiểm tra dữ liệu trước khi hỏi về số liệu kế toán.',keyboard:accKeyboard()};
   const system = 'Bạn là AI kế toán/kiểm toán của AuditPro, trả lời tiếng Việt ngắn gọn, chính xác. TUYỆT ĐỐI KHÔNG bịa bất kỳ con số, số tiền, ngày tháng, mã chứng từ hay số hiệu điều khoản/thông tư nào không có trong dữ liệu tài khoản. Nếu chưa có số liệu thì ghi rõ "chưa có dữ liệu thực tế". Nếu không chắc căn cứ ghi "cần đối chiếu văn bản hiện hành". Phân biệt dữ kiện tài khoản và giả định; không kết luận gian lận khi chưa đủ bằng chứng. Lưu ý đăng ký thuế hiện hành: TT 90/2026/TT-BTC hiệu lực 01/07/2026 thay thế TT 86/2024/TT-BTC.';
   const userText = `Tài khoản @${account.username}. ${ctxLines.join('\n')}\n\nCâu hỏi: ${q}`;
   let lastErr = null;
@@ -1426,7 +1446,7 @@ async function aiScreen(env, account, question) {
       const {text}=aiOut;
       if (!text || !String(text).trim()) throw new Error('AI trả về rỗng');
       // Slot already reserved atomically in checkAiRateLimit
-      return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 3500))}`,
+      return { text: `🤖 <b>AI AuditPro</b> (${esc(p.provider)})\n\n${esc(String(text).trim().slice(0, 2900))}\n\n${source?'Nguồn đối chiếu: '+esc(source.slice(0,550)):'Chưa xác minh sổ kế toán.'}`,
         keyboard: { inline_keyboard: [[btn('🤖 Hỏi tiếp: gõ /ai ...', 'ai_help')], menuRow()] } };
     } catch (err) { lastErr = err; }
   }
@@ -2240,7 +2260,7 @@ function protectedRows(book,months) {
 }
 
 // A stale sync, tombstone or partial backup must not silently remove a lock.
-async function checkLockRevision(db,account,it){
+async function checkLockRevision(db,account,it,env){
   if(it.store!=='app_state'||!(it.id==='accounting_state_v1'||String(it.id).startsWith('accounting_state_ws_')))return true;
   if(it.id!=='accounting_state_v1' && it.data?.workspaceId!==undefined &&
      it.data.workspaceId!==it.id.slice('accounting_state_ws_'.length))return null;
@@ -2290,7 +2310,10 @@ async function checkLockRevision(db,account,it){
     const shared=new Set([...prior].filter(p=>retained.has(p)));
     if(shared.size){
       try {
-        const a=protectedRows(prev,shared),b=protectedRows(fresh,shared);
+        const packed=prev.journalPack||fresh.journalPack;
+        if(packed&&await retainedJournal(env,account,ws,prev,shared)!==await retainedJournal(env,account,ws,fresh,shared))return false;
+        const a=protectedRows(packed?{...prev,journalEntries:[]}:prev,shared);
+        const b=protectedRows(packed?{...fresh,journalEntries:[]}:fresh,shared);
         if(a.length!==b.length||a.some((line,i)=>line!==b[i]))return false;
       }catch{return null;}
     }
@@ -2304,7 +2327,7 @@ async function checkLockRevision(db,account,it){
   }
   return true;
 }
-async function protectedEvidence(db,accountId,key,sha){
+async function protectedEvidence(db,accountId,key,sha,env){
   const books=await lockedBooks(db,accountId);
   if(!books.length)return false;
   const refs=(x)=>!!x&&typeof x==='object'&&Object.values(x).some(v=>
@@ -2333,7 +2356,11 @@ async function protectedEvidence(db,accountId,key,sha){
     const linked=r=>refs(r)||ids.has(r.documentId)||ids.has(String(r.sourceRef||'').replace(/^smartscan:/,''));
     const vouchers=(state.vouchers||[]).filter(linked);
     const voucherIds=new Set(vouchers.map(v=>v.id).filter(Boolean));
-    const journals=(state.journalEntries||[]).filter(j=>linked(j)||voucherIds.has(j.voucherId));
+    const journals=[];
+    try{
+      for await(const rows of journalPages(env,{id:accountId},ws,state))
+        for(const j of rows)if(linked(j)||voucherIds.has(j.voucherId))journals.push(j);
+    }catch{return true;}
     for(const row of [...matches,...vouchers,...journals]){
       identified=true;
       const periods=dates(row);
@@ -2410,6 +2437,138 @@ function lawWatch(){
   return entry.promise;
 }
 
+// Immutable, account and workspace scoped objects. The existing D1 revision
+// comparison is the only publication point. Staged blocks never replace a book.
+function journalKey(account,ws,hash){
+  if(!/^[a-zA-Z0-9_-]{1,48}$/.test(ws)||!/^[a-f0-9]{64}$/.test(hash))throw Error('Invalid block');
+  return 'journals/'+account.id+'/'+ws+'/'+hash;
+}
+async function journalDigest(text){
+  return sha256BytesHex(new TextEncoder().encode(text));
+}
+async function fetchJournalBlock(env,account,ws,hash){
+  const obj=await env.FILES.get(journalKey(account,ws,hash));
+  if(!obj||obj.size>4100000)throw Error('Missing block');
+  const text=await obj.text();
+  if(await journalDigest(text)!==hash)throw Error('Checksum mismatch');
+  const rows=JSON.parse(text);
+  if(!Array.isArray(rows)||!rows.length)throw Error('Empty block');
+  return rows;
+}
+async function journalRoute(request,env,account,ws,hash){
+  const reply=(data,status=200)=>jsonResp(data,status,request,env);
+  const key=journalKey(account,ws,hash);
+  if(request.method==='GET'){
+    try{return reply({rows:await fetchJournalBlock(env,account,ws,hash)});}
+    catch{return reply({error:'Không đọc được phần nhật ký hoặc sai SHA-256.'},409);}
+  }
+  if(request.method!=='POST'||readOnlyAccount(account))return reply({error:'Không có quyền ghi.'},403);
+  const body=await readJson(request,MAX_JSON_BYTES);
+  if(body?.__bodyTooLarge)return reply({error:'Phần nhật ký quá lớn.'},413);
+  if(!Array.isArray(body?.rows)||!body.rows.length)return reply({error:'Thiếu nhật ký.'},400);
+  const text=JSON.stringify(body.rows);
+  if(new TextEncoder().encode(text).length>4100000||await journalDigest(text)!==hash)
+    return reply({error:'Phần nhật ký quá lớn hoặc sai SHA-256.'},400);
+  const old=await env.FILES.get(key);
+  if(!old||await journalDigest(await old.text())!==hash)
+    await guardedBucketPut(env,key,text,{httpMetadata:{contentType:'application/json'}});
+  return reply({ok:true,hash});
+}
+async function* journalPages(env,account,ws,state){
+  if(!Object.hasOwn(state,'journalPack')){yield state.journalEntries||[];return;}
+  const pack=state.journalPack;
+  if(!pack||pack.ws!==ws||pack.version!==1||Object.hasOwn(state,'journalEntries')||
+    !Array.isArray(pack.parts)||!pack.parts.length||pack.parts.length>42||
+    new Set(pack.parts).size!==pack.parts.length||!Number.isSafeInteger(pack.count)||pack.count>150000)
+    throw Error('Invalid journal manifest');
+  let count=0;
+  for(const hash of pack.parts){
+    const rows=await fetchJournalBlock(env,account,ws,hash);
+    count+=rows.length;
+    if(count>pack.count)throw Error('Too many rows');
+    yield rows;
+  }
+  if(count!==pack.count)throw Error('Incomplete journal');
+}
+async function checkJournalPack(env,account,it){
+  if(it.store!=='app_state'||it.deleted)return true;
+  if(it.id==='accounting_state_v1')return !Object.values(it.data?.states||{}).some(s=>s?.journalPack);
+  if(!String(it.id).startsWith('accounting_state_ws_'))return true;
+  const st=it.data?.state;
+  if(!st)return !it.data?.journalPack;
+  if(!Object.hasOwn(st,'journalPack'))return !st.bookV2;
+  const ws=it.id.slice(20);
+  if(ws!==it.data.workspaceId||!Array.isArray(st.accounts)||!Array.isArray(st.vouchers))return false;
+  const ids=new Set(),codes=new Set(),accounts=new Set(st.accounts.map(a=>a.code));
+  for await(const rows of journalPages(env,account,ws,st)){
+    for(const j of rows){
+      const id=String(j?.id??'').trim(),code=String(j?.code??'').trim();
+      if(!id||ids.has(id)||!isIsoDateTg(j.date)||!Array.isArray(j.lines)||j.lines.length<2)return false;
+      ids.add(id);
+      if(!j.voided&&code){if(codes.has(code))return false;codes.add(code);}
+      if(!['','posted','draft','void'].includes(j.status??''))return false;
+      let debit=0,credit=0;
+      for(const l of j.lines){
+        const d=l.debit??0,c=l.credit??0;
+        if(!accounts.has(l.account)||![d,c].every(v=>typeof v==='number'&&v>=0&&v<=9e13&&Math.round(v*100)/100===v)||(d>0)===(c>0))return false;
+        debit+=Math.round(d*100);credit+=Math.round(c*100);
+      }
+      if(!Number.isSafeInteger(debit)||debit!==credit)return false;
+      if([j.totalDebit,j.totalCredit].some(x=>x!=null&&Math.round(Number(x)*100)!==debit))return false;
+    }
+  }
+  return true;
+}
+// Batch the retained entries independently of the transport block boundaries.
+// Preserve order. Even an unexplained reorder of a locked period requires review.
+async function retainedJournal(env,account,ws,st,months){
+  const digests=[];
+  let chunk=[];
+  for await(const rows of journalPages(env,account,ws,st)){
+    for(const j of rows){
+      if(![j.date,j.docDate,j.postingDate,j.postDate,j.period,j.periodLabel,j.month].some(v=>v&&months.has(evidenceMonth(v))))continue;
+      chunk.push(j);
+      if(chunk.length===512){
+        digests.push(await journalDigest(JSON.stringify(chunk)));
+        chunk=[];
+      }
+    }
+  }
+  digests.push(await journalDigest(JSON.stringify(chunk)));
+  return digests.join(':');
+}
+
+// D1 and R2 cannot share a transaction. Hide a claimed row before deleting its
+// object. A retry can finish an interrupted request after a five-minute lease.
+async function deleteBackupPair(env,accountId,row) {
+  const stamp = Date.now();
+  const args = [accountId,row.id,row.r2_key];
+  const match = ' WHERE account_id=? AND id=? AND r2_key=?';
+  const claim = await env.DB.prepare('UPDATE backups SET delete_started=?'+match+' AND delete_started<?')
+    .bind(stamp,...args,stamp-300000).run();
+  if (!claim.meta.changes) return false;
+  let confirmed = false;
+  try {
+    await env.FILES.delete(row.r2_key);
+    confirmed = true;
+    const done = await env.DB.prepare('DELETE FROM backups'+match+' AND delete_started=?')
+      .bind(...args,stamp).run();
+    if (!done.meta.changes) throw Error('Backup claim changed');
+    return true;
+  } catch (err) {
+    // A timeout may occur after R2 committed. Only republish a confirmed object.
+    let present = false;
+    if (!confirmed) {
+      try {
+        present = !!(env.FILES.head ? await env.FILES.head(row.r2_key) : await env.FILES.get(row.r2_key));
+      } catch { /* uncertain: leave hidden for retry */ }
+    }
+    await env.DB.prepare('UPDATE backups SET delete_started=?'+match+' AND delete_started=?')
+      .bind(present?0:-1,...args,stamp).run();
+    throw err;
+  }
+}
+
 
 function safeDecodePathParam(raw) {
   try { return decodeURIComponent(raw); } catch (_) { return null; }
@@ -2456,6 +2615,21 @@ export default {
         return jsonResp({ error: 'Chưa đăng nhập hoặc phiên đã hết hạn.' }, 401, request, env);
       }
 
+      const probe=path.match(/^\/api\/journal-presence\/([a-zA-Z0-9_-]{1,48})$/);
+      if(probe&&request.method==='POST'){
+        if(readOnlyAccount(account))return jsonResp({error:'Chỉ đọc.'},403,request,env);
+        const {parts}=await readJson(request,4096)||{};
+        if(!Array.isArray(parts)||parts.length>42||parts.some(h=>typeof h!=='string'||!/^[a-f0-9]{64}$/.test(h)))
+          return jsonResp({error:'Danh mục không hợp lệ.'},400,request,env);
+        const missing=[];
+        for(const hash of parts){
+          try{await fetchJournalBlock(env,account,probe[1],hash);}
+          catch{missing.push(hash);}
+        }
+        return jsonResp({missing},200,request,env);
+      }
+      const block=path.match(/^\/api\/journal\/([a-zA-Z0-9_-]{1,48})\/([a-f0-9]{64})$/);
+      if(block)return await journalRoute(request,env,account,block[1],block[2]);
       const readOnly=readOnlyAccount(account);
       if(readOnly && !['GET','HEAD','OPTIONS'].includes(request.method) &&
           (['/api/sync/push','/api/cloud-data','/api/backup','/api/backups'].includes(path)||path.startsWith('/api/backup/')||path.startsWith('/api/files/'))){
@@ -2642,30 +2816,44 @@ export default {
       if (request.method === 'GET' && path === '/api/backups') {
         const res = await env.DB.prepare(
           `SELECT id, schema_version, checksum_sha256, record_count, note, created_at
-           FROM backups WHERE account_id = ? ORDER BY created_at DESC LIMIT 50`
+           FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 50`
         ).bind(account.id).all();
         return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
       }
-      if (request.method === 'DELETE' && path.startsWith('/api/backup/')) {
-        const id = safeDecodePathParam(path.slice('/api/backup/'.length));
-        if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
-        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).first();
-        if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
-        if (meta.r2_key) {
-          try { await env.FILES.delete(meta.r2_key); }
-          catch (_) { return jsonResp({code:'BACKUP_DELETE_FAILED',error:'Chưa xác nhận xóa tệp sao lưu. Vui lòng thử lại.'},503,request,env); }
+      if (request.method === 'DELETE' && (path === '/api/backups' || path.startsWith('/api/backup/'))) {
+        const single = path !== '/api/backups';
+        const id = single ? safeDecodePathParam(path.slice('/api/backup/'.length)) : null;
+        if (single && !id) return jsonResp({error:'ID bản sao lưu không hợp lệ.'},400,request,env);
+        // Snapshot IDs only. A backup created during this operation must survive.
+        const query = 'SELECT id,r2_key FROM backups WHERE account_id=?' +
+          (single ? ' AND id=?' : ' ORDER BY created_at,id');
+        const {results:rows} = await env.DB.prepare(query).bind(account.id,...(single?[id]:[])).all();
+        if (single && !rows.length) return jsonResp({error:'Không tìm thấy bản sao lưu trong tài khoản này.'},404,request,env);
+        let count = 0;
+        const stop = async (status,code,message) => {
+          await writeLog(env,account.id,'backup_delete_stopped',code+' '+count+'/'+rows.length);
+          return jsonResp({code,deleted_backups:count,error:message+' Đã xóa '+count+'/'+rows.length+' bản.'},status,request,env);
+        };
+        for (const row of rows) {
+          // A snapshot has no reliable period scope. Recheck every workspace before each file.
+          try {
+            if ((await lockedBooks(env.DB,account.id)).length)
+              return stop(409,'PERIOD_LOCKED','Còn kỳ đã khóa. Dừng xóa sao lưu.');
+          } catch {
+            return stop(409,'BOOK_UNREADABLE','Không xác minh được trạng thái khóa kỳ.');
+          }
+          if (row.r2_key !== 'backups/'+account.id+'/'+row.id+'.json')
+            return stop(409,'BACKUP_KEY_INVALID','Cần đối chiếu đường dẫn sao lưu.');
+          try {
+            const deleted = await deleteBackupPair(env,account.id,row);
+            if (!deleted) return stop(409,'BACKUP_CHANGED','Bản sao lưu đã thay đổi hoặc đang được xóa. Hãy tải lại.');
+          } catch {
+            return stop(503,'BACKUP_DELETE_FAILED','Chưa xác nhận xóa xong. Hãy tải lại và thử lại.');
+          }
+          count++;
         }
-        await env.DB.prepare('DELETE FROM backups WHERE id = ? AND account_id = ?').bind(id, account.id).run();
-        await writeLog(env, account.id, 'backup_delete', id);
-        return jsonResp({ ok: true, deleted_backup: id }, 200, request, env);
-      }
-      if (request.method === 'DELETE' && path === '/api/backups') {
-        const res = await env.DB.prepare('SELECT id, r2_key FROM backups WHERE account_id = ?').bind(account.id).all();
-        const rows = res.results || [];
-        for (const row of rows) { if (row.r2_key) await env.FILES.delete(row.r2_key); }
-        await env.DB.prepare('DELETE FROM backups WHERE account_id = ?').bind(account.id).run();
-        await writeLog(env, account.id, 'backup_delete_all', String(rows.length));
-        return jsonResp({ ok: true, deleted_backups: rows.length }, 200, request, env);
+        await writeLog(env,account.id,single?'backup_delete':'backup_delete_all',single?id:String(count));
+        return jsonResp(single?{ok:true,deleted_backup:id}:{ok:true,deleted_backups:count},200,request,env);
       }
       if (request.method === 'DELETE' && path === '/api/cloud-data') {
         if((await lockedBooks(env.DB,account.id)).length)return jsonResp({code:'PERIOD_LOCKED',error:'Còn kỳ đã khóa. Không thể xóa toàn bộ dữ liệu Cloud.'},409,request,env);
@@ -2689,13 +2877,24 @@ export default {
           }
           cursor = listed.truncated ? listed.cursor : undefined;
         } while (cursor);
+        // Only the explicit accounting purge may remove content-addressed journal blocks.
+        if(includeAccounting){
+          do{
+            const listed=await env.FILES.list({prefix:'journals/'+account.id+'/',limit:500});
+            if(!listed.objects.length)break;
+            const changed=await env.DB.prepare('SELECT COUNT(*) AS n FROM records WHERE account_id = ?').bind(account.id).first();
+            if(changed.n)return jsonResp({code:'PARTIAL_DELETE',error:'Có thay đổi từ máy khác. Dừng dọn nhật ký.'},409,request,env);
+            for(const obj of listed.objects){await env.FILES.delete(obj.key);deletedFiles++;}
+            if(!listed.truncated)break;
+          }while(true);
+        }
         await writeLog(env, account.id, 'cloud_data_delete', `${Number(cnt && cnt.n) || 0} records, ${deletedFiles} files, kept ${preservedAccounting} acct backups`);
         return jsonResp({ ok: true, deleted_records: Number(cnt && cnt.n) || 0, deleted_files: deletedFiles, preserved_accounting_files: preservedAccounting }, 200, request, env);
       }
       if (request.method === 'GET' && path.startsWith('/api/backup/')) {
         const id = safeDecodePathParam(path.slice('/api/backup/'.length));
         if (id === null) return jsonResp({ error: 'ID bản sao lưu không hợp lệ.' }, 400, request, env);
-        const meta = await env.DB.prepare('SELECT * FROM backups WHERE id = ? AND account_id = ?')
+        const meta = await env.DB.prepare('SELECT * FROM backups WHERE delete_started=0 AND id = ? AND account_id = ?')
           .bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
         const obj = await env.FILES.get(meta.r2_key);
@@ -2734,7 +2933,12 @@ export default {
           if(it.force||keys.has(key))return jsonResp({error:'Trùng bản ghi hoặc yêu cầu ghi đè. Tải lại và đối chiếu trước khi đồng bộ.'},400,request,env);
           if(new TextEncoder().encode(JSON.stringify(it.data||{})).length>1950000)
             return jsonResp({code:'RECORD_TOO_LARGE',error:'Bản ghi '+String(it.id).slice(0,80)+' quá lớn cho D1. Chưa ghi gói này.'},413,request,env);
-          const revisionAllowed=await checkLockRevision(env.DB,account,it);
+          try{
+            if(!await checkJournalPack(env,account,it))throw Error('Invalid book');
+          }catch{
+            return jsonResp({code:'INVALID_JOURNAL',error:'Thiếu phần nhật ký, sai mã kiểm tra, trùng hoặc lệch bút toán. Chưa ghi gói.'},409,request,env);
+          }
+          const revisionAllowed=await checkLockRevision(env.DB,account,it,env);
           if(revisionAllowed===null)return jsonResp({code:'INVALID_PERIOD',error:'Kiểm tra kỳ YYYY-MM, công ty, biên bản khóa sổ và giải trình cảnh báo.'},400,request,env);
           if(!revisionAllowed)return jsonResp({code:'PERIOD_LOCKED',error:'Kỳ đã khóa. Không thể thay đổi chứng từ, bút toán hoặc biên bản khi chưa mở khóa có lý do.'},409,request,env);
           keys.add(key);
@@ -2963,7 +3167,7 @@ export default {
         const meta = await env.DB.prepare(
           'SELECT sha256, size_bytes, ref_count FROM cloud_files WHERE key = ? AND account_id = ?'
         ).bind(key, account.id).first();
-        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256)){
+        if(await protectedEvidence(env.DB,account.id,key,meta?.sha256,env)){
           return jsonResp({code:'PERIOD_LOCKED',error:'Tệp thuộc kỳ đã khóa hoặc chưa xác định được kỳ khi đang có sổ khóa. Kiểm tra liên kết chứng từ.'},409,request,env);
         }
         const changed=meta?await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count-1,updated_at=? WHERE key=? AND account_id=? AND ref_count>1 RETURNING ref_count')
