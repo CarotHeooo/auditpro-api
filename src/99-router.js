@@ -253,10 +253,13 @@ export default {
         }
         const clean = {};
         let recordCount = 0;
-        ALLOWED_STORES.forEach((s) => {
-          clean[s] = Array.isArray(dataObj[s]) ? dataObj[s] : [];
-          recordCount += clean[s].length;
-        });
+        for(const store of ALLOWED_STORES){
+          const rows=Object.hasOwn(dataObj,store)?dataObj[store]:[];
+          try{validateSnapshotStore(store,rows);}
+          catch(err){return jsonResp({code:'INVALID_BACKUP',error:err instanceof SyntaxError?'Dữ liệu Smart Scan không hợp lệ.':err.message},400,request,env);}
+          clean[store]=rows;
+          recordCount+=rows.length;
+        }
         const serialized = JSON.stringify(clean);
         const checksum = await sha256Hex(serialized);
         const now = nowISO();
@@ -357,6 +360,8 @@ export default {
         const meta = await env.DB.prepare('SELECT * FROM backups WHERE delete_started=0 AND id = ? AND account_id = ?')
           .bind(id, account.id).first();
         if (!meta) return jsonResp({ error: 'Không tìm thấy bản sao lưu trong tài khoản này.' }, 404, request, env);
+        if(meta.r2_key!=='backups/'+account.id+'/'+id+'.json')
+          return jsonResp({code:'BACKUP_KEY_INVALID',error:'Đường dẫn không khớp tài khoản hoặc mã bản sao.'},409,request,env);
         const obj = await env.FILES.get(meta.r2_key);
         if (!obj) return jsonResp({ error: 'File sao lưu trên R2 không tồn tại.' }, 404, request, env);
         const text = await obj.text();

@@ -218,6 +218,33 @@ async function updateFindingStatus(env, account, id, code, chatType) {
   await writeLog(env, account.id, 'telegram_finding_status', `${id}: ${label}`);
   return detailScreen(env, account, 'findings', id, chatType, `✅ Đã đổi trạng thái: <b>${esc(label)}</b>`);
 }
+// Cloud snapshots are standalone. References into a device or journal bucket
+// are not a substitute for the entries needed during a restore.
+function validateSnapshotStore(store,rows){
+  if(!Array.isArray(rows))throw Error('Kho '+store+' phải là danh sách.');
+  const seen=new Set();
+  for(const row of rows){
+    if(!row||!['string','number'].includes(typeof row.id)||!row.id||!String(row.id).trim()||seen.has(String(row.id)))
+      throw Error('Thiếu hoặc trùng ID ở kho '+store+'.');
+    seen.add(String(row.id));
+    if(store!=='app_state')continue;
+    const d=row.data??row;
+    if(row.id==='smart_scan_queue_v1'){
+      const q=typeof d.queue==='string'?JSON.parse(d.queue):d.queue;
+      validateSnapshotStore('Smart Scan',q?.records);
+      continue;
+    }
+    const ws=String(row.id).startsWith('accounting_state_ws_')?row.id.slice(20):'';
+    const states=ws?{[ws]:d.state}:row.id==='accounting_state_v1'?d.states:null;
+    if(!states||typeof states!=='object'||Array.isArray(states)||ws&&d.workspaceId!==undefined&&ws!==d.workspaceId)
+      throw Error('Không xác nhận được hồ sơ kế toán.');
+    for(const [key,state] of Object.entries(states)){
+      if(!/^[a-zA-Z0-9_-]{1,48}$/.test(key)||['__proto__','constructor','prototype'].includes(key)||
+         state?.bookV2||state?.journalPack||!['accounts','vouchers','journalEntries'].every(k=>Array.isArray(state?.[k])))
+        throw Error('Sổ thiếu dữ liệu hoặc chỉ chứa tham chiếu. Hãy sao lưu riêng bằng R2 hoặc JSON trong Kế toán.');
+    }
+  }
+}
 async function createSnapshotBackup(env, account, note) {
   const res = await env.DB.prepare(
     'SELECT store, id, audit_id, data, updated_at FROM records WHERE account_id = ? AND deleted = 0 ORDER BY store, updated_at LIMIT 10000'
@@ -226,12 +253,14 @@ async function createSnapshotBackup(env, account, note) {
   ALLOWED_STORES.forEach((s) => { dataObj[s] = []; });
   let recordCount = 0;
   for (const row of (res.results || [])) {
-    if (!dataObj[row.store]) continue;
-    const data = parseRecordData(row);
-    const obj = { id: row.id, ...data };
+    if (!ALLOWED_STORES.has(row.store))throw Error('Không xác minh được kho dữ liệu.');
+    const data=readProtectedBook(row.data);
+    if(data.id!=null&&String(data.id)!==row.id)throw Error('Sai ID bản ghi sao lưu.');
+    const obj = {...data,id:row.id};
     if (row.audit_id && !obj.audit_id) obj.audit_id = row.audit_id;
     dataObj[row.store].push(obj); recordCount++;
   }
+  for(const store of ALLOWED_STORES)validateSnapshotStore(store,dataObj[store]);
   const serialized = JSON.stringify(dataObj);
   const checksum = await sha256Hex(serialized);
   const now = nowISO();
