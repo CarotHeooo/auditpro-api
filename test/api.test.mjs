@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.38', async () => {
+test('health trả phiên bản 2.4.39', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.38');
+  assert.equal(r.data.version, '2.4.39');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -606,7 +606,7 @@ test('Anthropic and OpenAI-compatible chat return a consistent response',async t
 import {readFileSync} from 'node:fs';
 // Load private helpers in an isolated test module without changing Worker exports.
 const internals=readFileSync(new URL('../worker.js',import.meta.url),'utf8')+
-  '\nexport {MAX_JSON_BYTES,routeTelegramCallback,lawMetadata,callCloudAiProvider,accountingTaxScreen,accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
+  '\nexport {searchScreen,createSnapshotBackup,MAX_JSON_BYTES,routeTelegramCallback,lawMetadata,callCloudAiProvider,accountingTaxScreen,accountingSummaryScreen,accountingCheckScreen,loadAccountingSnapshot,telegramHtml,logsScreen,handleTelegramFile,isDuplicateTgUpdate,verifyUploadBytes,sha256Hex};';
 const loadWorker=tag=>import('data:text/javascript;base64,'+Buffer.from(internals).toString('base64')+'#'+tag);
 const helpers=await loadWorker('test');
 
@@ -1239,4 +1239,103 @@ test('Backup: complete workspace and scan survive upload and readback',async()=>
  assert.equal(loaded.status,200);
  assert.deepEqual(loaded.data.data.app_state,data.app_state);
  assert.equal(loaded.data.checksum_sha256,saved.data.checksum_sha256);
+});
+
+test('2.4.39 · Telegram nhận, lưu, liên kết trùng và gửi lại PDF nguyên gốc',async t=>{
+ const h=createHarness({TELEGRAM_BOT_TOKEN:'mock'}),{token,user}=await h.bootstrapAndLogin();
+ await h.DB.prepare("INSERT INTO telegram_links(chat_id,account_id,telegram_user_id,linked_at) VALUES('123',?,'123',?)").bind(user.id,new Date().toISOString()).run();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ const bytes='%PDF-1.4\n%%EOF';
+ let sent,signal;
+ globalThis.fetch=async (url,opts)=>{
+   if(url.includes('/file/bot')){signal=opts.signal;return new Response(bytes);}
+   if(url.endsWith('/sendDocument')){
+     sent=opts.body.get('document');
+     return Response.json({ok:true,result:{document:{file_id:'1',file_size:sent.size}}});
+   }
+   return Response.json({ok:true,result:{file_path:'file.pdf'}});
+ };
+ for(let i=0;i<2;i++) await helpers.handleTelegramFile(h.env,user,{document:{file_id:'abc',file_name:'hd.pdf'}},'123');
+ assert.ok(signal);assert.equal(h.FILES._map.size,1);
+ const row=await h.DB.prepare('SELECT key,ref_count FROM cloud_files').first();
+ assert.equal(row.ref_count,2);
+ assert.equal((await h.call('POST','/api/files/telegram',{token,body:{key:row.key}})).status,200);
+ assert.equal(sent.name,'hd.pdf');assert.equal(sent.type,'application/pdf');assert.equal(await sent.text(),bytes);
+});
+test('2.4.39 · tìm theo giá trị, từ chối nút cũ và đồng bộ trạng thái mới',async()=>{
+ const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
+ const data={id:'f1',title:'THUẾ',status:'Mới'};
+ const push=await h.call('POST','/api/sync/push',{token,body:{items:[{store:'findings',id:data.id,data}]}});
+ assert.equal(push.data.upserted,1);
+ assert.match((await helpers.searchScreen(h.env,user,'thuế')).text,/THUẾ/);
+ assert.match((await helpers.searchScreen(h.env,user,'title')).text,/Không thấy/);
+ const run=cmd=>helpers.routeTelegramCallback(h.env,user,cmd,'private');
+ const screen=await run('v:f:f1');
+ const cmd=screen.keyboard.inline_keyboard.flat().find(b=>b.callback_data.startsWith('fs:d')).callback_data;
+ assert.match((await run(cmd)).text,/Đã đổi trạng thái/);
+ assert.match((await run(cmd.replace('fs:d','fs:o'))).text,/đã thay đổi/);
+ const row=await h.DB.prepare("SELECT * FROM records WHERE id='f1'").first();
+ assert.equal(JSON.parse(row.data).status,'Hoàn thành');
+ assert.equal(JSON.parse(row.data).updated_at,row.updated_at);
+ assert.ok(row.updated_at>push.data.server_time);
+});
+test('2.4.39 · biên số lượng backup không cắt dữ liệu',async()=>{
+ const h=createHarness(),{user}=await h.bootstrapAndLogin();
+ for(const size of [9999,10000,10001]){
+   const rows=Array.from({length:size},(_,i)=>({store:'documents',id:String(i),data:'{}'}));
+   const env={...h.env,DB:{prepare:q=>q.startsWith('SELECT store, id, audit_id')?{bind:()=>({all:()=>({results:rows})})}:h.DB.prepare(q)}};
+   const make=()=>helpers.createSnapshotBackup(env,user,'test');
+   if(size>10000) await assert.rejects(make,/10.000/);
+   else assert.equal((await make()).recordCount,size);
+ }
+ assert.equal(h.FILES._map.size,2);
+});
+test('2.4.39 · trùng nội dung giữ nguyên loại tệp',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const upload=name=>h.call('POST','/api/files/upload',{token,body:{name,contentType:'application/json',base64:Buffer.from('{"a":2}').toString('base64')}});
+ const a=await upload('accounting_demo.json'),b=await upload('other.json');
+ assert.equal(a.data.category,'backup');assert.equal(b.data.key,a.data.key);
+ assert.equal(b.data.category,a.data.category);
+});
+test('2.4.39 · Telegram cảnh báo ở ngày chuyển tiếp GTGT 8%',async()=>{
+ for(const day of ['24','25','31']){
+  const r=await snapshot40([],[{...input41,vatRate:8,amount:1080000,docDate:'2026-12-'+day}]);
+  assert.equal(r.tax.includes('hóa đơn 8%'),day!=='24');
+ }
+});
+test('2.4.39 · phân trang cùng thời điểm không mất bản sao, kiểm tra trang Telegram',async()=>{
+ const h=await backupFixture(51);
+ await h.DB.prepare("UPDATE backups SET created_at='2026-12-01T00:00:00.000Z'").run();
+ const first=(await h.call('GET')).data;
+ assert.equal(first.backups.length,50);assert.equal(first.has_more,true);
+ const second=(await h.call('GET','/api/backups?cursor='+encodeURIComponent(first.next_cursor))).data;
+ assert.equal(second.backups.length,1);assert.equal(second.has_more,false);
+ assert.deepEqual([...first.backups,...second.backups].map(x=>x.id).sort(),h.ids.sort());
+ assert.equal((await h.call('GET','/api/backups?cursor=x')).status,400);
+ const user=await h.DB.prepare('SELECT id FROM accounts LIMIT 1').first();
+ const run=x=>helpers.routeTelegramCallback(h.env,user,x,'private');
+ for(const cmd of ['backups','findings']){
+   if(cmd==='findings'){
+     const items=Array.from({length:11},(_,i)=>({store:'findings',id:'x'+i,data:{id:'x'+i,title:'chung tu '+i}}));
+     assert.equal((await h.call('POST','/api/sync/push',{items})).data.upserted,11);
+   }
+   const next=(await run(cmd)).keyboard.inline_keyboard.flat().find(x=>x.text.includes('Tiếp'));
+   const page=await run(next.callback_data);
+   assert.ok(page.keyboard.inline_keyboard.flat().some(x=>x.text.includes('Trước')));
+ }
+});
+test('2.4.39 · lỗi D1 trước commit không để tệp Telegram mồ côi',async t=>{
+ const h=createHarness({TELEGRAM_BOT_TOKEN:'mock'}),{user}=await h.bootstrapAndLogin();
+ const orig=globalThis.fetch;t.after(()=>globalThis.fetch=orig);
+ globalThis.fetch=async url=>url.includes('/file/bot')?new Response('%PDF-1.4\n%%EOF'):Response.json({ok:true,result:{file_path:'hd.pdf'}});
+ const env={...h.env,DB:{prepare:h.DB.prepare,batch:async()=>{throw Error('D1 offline')}}};
+ await assert.rejects(helpers.handleTelegramFile(env,user,{document:{file_id:'abc',file_name:'hd.pdf'}},'123'),/D1 offline/);
+ assert.equal(h.FILES._map.size,0);
+ assert.equal((await h.DB.prepare('SELECT count(*) n FROM cloud_files').first()).n,0);
+});
+test('2.4.39 · tệp thường không thể xác nhận thay cho bản sao kế toán',async()=>{
+ const h=createHarness(),{token}=await h.bootstrapAndLogin();
+ const upload=name=>h.call('POST','/api/files/upload',{token,body:{name,contentType:'application/json',base64:Buffer.from('{"x":1}').toString('base64')}});
+ assert.equal((await upload('test.json')).status,201);
+ assert.equal((await upload('accounting_ws.json')).status,409);
 });
