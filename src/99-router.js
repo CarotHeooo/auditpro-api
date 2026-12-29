@@ -133,10 +133,12 @@ export default {
         if (cpwFails && Number(cpwFails.c) >= 10) {
           return jsonResp({ error: 'Nhập sai mật khẩu hiện tại quá nhiều lần. Thử lại sau 15 phút.' }, 429, request, env);
         }
-        const body = await readJson(request) || {};
+        const body = await readJson(request);
+        if (body?.__bodyTooLarge) return jsonResp({error:'Nội dung vượt giới hạn dung lượng.'},413,request,env);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonResp({error:'JSON không hợp lệ.'},400,request,env);
         const current = String(body.current_password || '');
         const next = String(body.new_password || '');
-        if (!validPassword(next)) return jsonResp({ error: 'Mật khẩu mới phải từ 8 ký tự.' }, 400, request, env);
+        if (!validPassword(next)) return jsonResp({ error: 'Mật khẩu mới phải từ 8 đến 128 ký tự.' }, 400, request, env);
         if (current === next) return jsonResp({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' }, 400, request, env);
         const full = await env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(account.id).first();
         if (!full || !(await verifyPassword(current, full))) {
@@ -208,8 +210,11 @@ export default {
         return jsonResp({ ok: sent }, sent ? 200 : 502, request, env);
       }
       if (request.method === 'POST' && path === '/api/telegram') {
-        const body = await readJson(request) || {};
-        const text = String(body.text || '').trim().slice(0, 4000);
+        const body = await readJson(request);
+        if (body?.__bodyTooLarge) return jsonResp({error:'Nội dung vượt giới hạn dung lượng.'},413,request,env);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonResp({error:'JSON không hợp lệ.'},400,request,env);
+        const text = String(body.text || '').trim();
+        if (text.length>4000) return jsonResp({ok:false,error:'Báo cáo quá 4.000 ký tự. Hãy chia nhỏ hoặc gửi tệp. Chưa gửi tin.'},400,request,env);
         if (!text) return jsonResp({ ok: false, error: 'Nội dung báo cáo trống.' }, 400, request, env);
         const links = await env.DB.prepare('SELECT chat_id FROM telegram_links WHERE account_id = ?')
           .bind(account.id).all();
@@ -277,11 +282,23 @@ export default {
           201, request, env);
       }
       if (request.method === 'GET' && path === '/api/backups') {
-        const res = await env.DB.prepare(
+        const cursor=url.searchParams.get('cursor');
+        let boundary=[];
+        if(cursor!==null){
+          try { boundary=JSON.parse(cursor); } catch { boundary=null; }
+          if(!Array.isArray(boundary)||boundary.length!==2||!boundary.every(x=>typeof x==='string'&&x.length>0&&x.length<=256))
+            return jsonResp({error:'Mốc phân trang không hợp lệ.'},400,request,env);
+        }
+        const res=await env.DB.prepare(
           `SELECT id, schema_version, checksum_sha256, record_count, note, created_at
-           FROM backups WHERE delete_started=0 AND account_id = ? ORDER BY created_at DESC LIMIT 50`
-        ).bind(account.id).all();
-        return jsonResp({ ok: true, backups: res.results || [] }, 200, request, env);
+           FROM backups WHERE delete_started=0 AND account_id = ?
+           ${cursor?'AND (created_at,id)<(?,?)':''}
+           ORDER BY created_at DESC,id DESC LIMIT 51`
+        ).bind(account.id,...boundary).all();
+        const backups=res.results.slice(0,50);
+        const more=res.results.length>50;
+        const last=backups.at(-1);
+        return jsonResp({ok:true,backups,has_more:more,next_cursor:more?JSON.stringify([last.created_at,last.id]):null},200,request,env);
       }
       if (request.method === 'DELETE' && (path === '/api/backups' || path.startsWith('/api/backup/'))) {
         const single = path !== '/api/backups';
@@ -409,12 +426,7 @@ export default {
           keys.add(key);
         }
         // A D1 batch commits its clock and records together. Concurrent batches get distinct cursors.
-        const clock=env.DB.prepare(`INSERT INTO sync_clock(account_id,stamp)
-          VALUES(?,max(?,coalesce((SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(updated_at),'+0.001 seconds')
-            FROM records WHERE account_id=?),'')))
-          ON CONFLICT(account_id) DO UPDATE SET stamp=max(excluded.stamp,
-            strftime('%Y-%m-%dT%H:%M:%fZ',sync_clock.stamp,'+0.001 seconds')) RETURNING stamp`)
-          .bind(account.id,nowISO(),account.id);
+        const clock=syncClockStatement(env,account);
         const stmts = [], conflicts = [];
         for (const it of items) {
           const rec = it.data && typeof it.data === 'object' ? it.data : { id: String(it.id) };
@@ -561,10 +573,12 @@ export default {
         const cat = classifyR2Category(`evidence/${account.id}/${name}`, check.ext);
         // SHA-256 deduplication: reuse existing object if identical content already stored
         const findFile = () => env.DB.prepare(
-          'SELECT key, size_bytes, ref_count FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
+          'SELECT key, size_bytes, ref_count, category FROM cloud_files WHERE account_id = ? AND sha256 = ? LIMIT 1'
         ).bind(account.id, sha256).first();
         const linkExisting = async existing => {
           if(!existing?.ref_count)return jsonResp({error:'Tệp đang thay đổi, thử lại.'},409,request,env);
+          if(cat==='backup' && (existing.category!=='backup' || !existing.key.endsWith('_'+name)))
+            return jsonResp({error:'Nội dung trùng tệp khác mục đích hoặc hồ sơ. Chưa lưu bản sao kế toán.'},409,request,env);
           const headObj = (typeof env.FILES.head === 'function') ? await env.FILES.head(existing.key) : await env.FILES.get(existing.key);
           if (headObj) {
             const linked=await env.DB.prepare('UPDATE cloud_files SET ref_count=ref_count+1,updated_at=? WHERE key=? AND account_id=? AND ref_count>0 RETURNING ref_count')
@@ -573,7 +587,7 @@ export default {
             const nextRefs=linked.ref_count;
             const usage = await computeStorageUsage(env, account.id);
             await writeLog(env, account.id, 'file_dedup', `${existing.key} (ref=${nextRefs}, sha=${sha256.slice(0, 12)})`);
-            return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: cat, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
+            return jsonResp({ ok: true, key: existing.key, size: Number(existing.size_bytes) || bin.length, sha256, category: existing.category, deduplicated: true, ref_count: nextRefs, usage }, 200, request, env);
           }
           return jsonResp({error:'Thiếu tệp gốc trên R2. Hãy kiểm tra trước khi tạo liên kết mới.'},409,request,env);
         };
@@ -592,11 +606,7 @@ export default {
         const _rand = crypto.randomUUID().slice(0,8);
         const key = `evidence/${account.id}/${Date.now()}_${_rand}_${name}`;
         await guardedBucketPut(env,key, bin, { httpMetadata: { contentType: check.contentType } });
-        const inserted=await env.DB.prepare(
-          `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
-           SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?
-           WHERE NOT EXISTS (SELECT 1 FROM cloud_files WHERE account_id=? AND sha256=?)`
-        ).bind(key, account.id, name, check.contentType, cat, sha256, bin.length, nowIso, nowIso,account.id,sha256).run();
+        const inserted=await registerFile(env,account,key,name,check.contentType,cat,sha256,bin.length,nowIso).run();
         if(!inserted.meta.changes){
           // Another request committed this content while our private object was uploading.
           await env.FILES.delete(key);

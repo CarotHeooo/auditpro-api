@@ -54,6 +54,9 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data === 'help') return helpScreen(env, chatType, account);
   if (data === 'link_help') return menuScreen(env, chatType, null);
   if (!account) return menuScreen(env, chatType, null);
+  const page=/^pg:([afd]):([0-9]{1,6}):(.*)$/.exec(data);
+  if(page)return listScreen(env,account,TG_CODE_STORE[page[1]],page[3],Number(page[2]));
+  if(/^bk:[0-9]{1,6}$/.test(data))return backupsScreen(env,account,'',Number(data.slice(3)));
   if (data === 'overview') return overviewScreen(env, account);
   if (data === 'accounting') return accountingSummaryScreen(env, account);
   if (data === 'acc_tax') return accountingTaxScreen(env, account);
@@ -78,7 +81,10 @@ async function routeTelegramCallback(env, account, data, chatType) {
   if (data.startsWith('af:')) return listScreen(env, account, 'findings', data.slice(3));
   if (data.startsWith('fs:')) {
     const rest = data.slice(3); const sep = rest.indexOf(':');
-    return updateFindingStatus(env, account, rest.slice(sep + 1), rest.slice(0, sep), chatType);
+    const args=rest.slice(sep+1);
+    const cut=args.indexOf(':');
+    if(cut<1) return {text:'Nút cũ đã hết hiệu lực. Mở lại phát hiện.',keyboard:{inline_keyboard:[menuRow()]}};
+    return updateFindingStatus(env,account,args.slice(cut+1),rest.slice(0,sep),chatType,args.slice(0,cut));
   }
   if (data.startsWith('v:')) {
     const rest = data.slice(2); const sep = rest.indexOf(':');
@@ -132,7 +138,11 @@ async function processTelegramUpdate(request,env,update){
       const screen = await routeTelegramCallback(env, account, String(cq.data || ''), chatType);
       await editTelegramTo(env, chatId, cqMsg.message_id, screen.text, screen.keyboard);
     } catch (err) {
-      console.error('Telegram callback error:', err && err.stack ? err.stack : err);
+      if(err instanceof SnapshotError) {
+        await sendTelegramTo(env,chatId,'⚠️ '+esc(err.message));
+        return new Response('OK');
+      }
+      console.error('Telegram callback error',err?.name);
       await sendTelegramTo(env, chatId, '❌ Không thể xử lý thao tác lúc này. Vui lòng thử lại sau (mã: TG_CALLBACK_ERR).');
     }
     return new Response('OK');
@@ -289,7 +299,11 @@ async function processTelegramUpdate(request,env,update){
     else screen = menuScreen(env, chatType, account);
     await sendTelegramTo(env, chatId, screen.text, screen.keyboard);
   } catch (err) {
-    console.error('Telegram webhook error:', err && err.stack ? err.stack : err);
+    if(err instanceof SnapshotError) {
+      await sendTelegramTo(env,chatId,'⚠️ '+esc(err.message));
+      return new Response('OK');
+    }
+    console.error('Telegram webhook error',err?.name);
     await sendTelegramTo(env, chatId, '❌ Lỗi hệ thống tạm thời. Vui lòng thử lại sau (mã: TG_INTERNAL_ERR).');
   }
   return new Response('OK');

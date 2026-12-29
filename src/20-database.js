@@ -175,12 +175,13 @@ async function computeStorageUsage(env, accountId) {
       else evidenceBytes += sz;
     }
   } catch (_) { console.warn('[AuditPro] storageEstimate'); }
+  let incomplete=false;
   // Include legacy R2 objects uploaded before cloud_files tracking (bounded scan)
   for (const prefix of [`evidence/${accountId}/`, `backups/${accountId}/`, `journals/${accountId}/`]) {
     let cursor;
     let pages = 0;
     do {
-      const listed = await env.FILES.list({ prefix, limit: 500, cursor });
+      const listed = await env.FILES.list({ prefix, limit: 1000, cursor });
       for (const obj of (listed && Array.isArray(listed.objects) ? listed.objects : [])) {
         const k = String(obj.key || '');
         if (seenFromMeta.has(k)) continue;
@@ -194,7 +195,9 @@ async function computeStorageUsage(env, accountId) {
       }
       cursor = listed && listed.truncated ? listed.cursor : undefined;
       pages++;
-    } while (cursor && pages < 4);
+      if(listed?.truncated && !cursor) incomplete=true;
+    } while (cursor && pages < 40);
+    if(cursor) incomplete=true;
   }
   const totalR2 = evidenceBytes + docsBytes + backupBytes;
   const r2Pct = Math.round((totalR2 / R2_QUOTA_BYTES) * 1000) / 10;
@@ -224,7 +227,7 @@ async function computeStorageUsage(env, accountId) {
       docs_quota_bytes: R2_CAT_DOCS_BYTES,
       backup_bytes: backupBytes,
       backup_quota_bytes: R2_CAT_BACKUP_BYTES,
-      count: fileCount,
+      count: fileCount, incomplete,
       dedup_saved_bytes: dedupSavedBytes,
       upload_blocked: r2Pct >= R2_HARD_STOP_PCT,
     },
@@ -237,6 +240,7 @@ async function computeStorageUsage(env, accountId) {
       level: storageLevel(d1Pct),
     },
     warnings: [
+      incomplete ? 'Chưa kiểm kê hết R2. Dung lượng hiển thị chỉ là mức tối thiểu.' : '',
       r2Pct >= R2_HARD_STOP_PCT ? `R2 đã đạt ${r2Pct}% (≥95%) — tạm khóa tải lên mới để giữ gói $0.` :
       r2Pct >= R2_WARN_85_PCT ? `Cảnh báo: R2 đã dùng ${r2Pct}% (≥85%). Nên dọn bớt bản sao lưu cũ.` :
       r2Pct >= R2_WARN_70_PCT ? `Lưu ý: R2 đã dùng ${r2Pct}% (≥70%).` : '',
@@ -288,4 +292,20 @@ async function guardedBucketPut(env,key,data,opts){
   }finally{
     try{await sql('DELETE FROM r2_inflight WHERE id=?').bind(id).run();}catch(_){/* expires automatically on next cleanup */}
   }
+}
+
+function syncClockStatement(env,account){
+  return env.DB.prepare(`INSERT INTO sync_clock(account_id,stamp)
+          VALUES(?,max(?,coalesce((SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(updated_at),'+0.001 seconds')
+            FROM records WHERE account_id=?),'')))
+          ON CONFLICT(account_id) DO UPDATE SET stamp=max(excluded.stamp,
+            strftime('%Y-%m-%dT%H:%M:%fZ',sync_clock.stamp,'+0.001 seconds')) RETURNING stamp`)
+          .bind(account.id,nowISO(),account.id);
+}
+function registerFile(env,account,key,name,contentType,cat,sha256,size,nowIso){
+  return env.DB.prepare(
+          `INSERT INTO cloud_files (key, account_id, name, content_type, category, sha256, size_bytes, ref_count, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM cloud_files WHERE account_id=? AND sha256=?)`
+        ).bind(key, account.id, name, contentType, cat, sha256, size, nowIso, nowIso,account.id,sha256);
 }

@@ -74,11 +74,12 @@ async function loadAccountingSnapshot(env, account) {
   }
 
   function periodVat(rows) {
+    let transition8Count=0;
     const seenInv = new Set();
     const isCashMethodTg = m => vatPaymentKind(m)==='cash';
     const isBankMethodTg = m => ['bank','noncash'].includes(vatPaymentKind(m));
     const normSellerDayTg = (v) => {
-      const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const p = String(v.sellerMst || v.taxCode || v.party || v.partner || '').normalize('NFC').trim().toLowerCase().replace(/[\s.\-]/g, '');
       return (p && isIsoDateTg(v.docDate)) ? `${p}|${v.docDate}` : '';
     };
     let vatIn = 0, vatOut = 0, dupCount = 0, dupVat = 0, cashRiskCount = 0, vatAtRisk = 0, invalidVoucherCount = 0, pendingPayCount = 0, pendingPayVat = 0;
@@ -94,6 +95,7 @@ async function loadAccountingSnapshot(env, account) {
         invalidVoucherCount += 1;
         return;
       }
+      if (r===8 && v.docDate>='2026-12-25' && v.docDate<='2026-12-31' && ['Hóa đơn đầu vào','Hóa đơn đầu ra','Hàng bán bị trả lại','Giảm giá hàng bán','Hàng mua trả lại','Hàng mua bị trả lại','Giảm giá hàng mua'].includes(v.type)) transition8Count++;
       const saleAdj=['Hàng bán bị trả lại','Giảm giá hàng bán'].includes(v.type);
       const buyAdj=['Hàng mua trả lại','Hàng mua bị trả lại','Giảm giá hàng mua'].includes(v.type);
       if (!saleAdj&&!buyAdj&&v.type !== 'Hóa đơn đầu vào' && v.type !== 'Hóa đơn đầu ra') return;
@@ -111,8 +113,8 @@ async function loadAccountingSnapshot(env, account) {
       const codeRaw = String(v.docNo || v.code || '').trim().toLowerCase().replace(/\s+/g, '');
       const code = /^\d+$/.test(codeRaw) ? codeRaw.replace(/^0+(?=\d)/, '') : codeRaw;
       const serial = String(v.series || v.docSerial || '').trim().toLowerCase().replace(/[\s-]/g, '').replace(/^[12](?=[a-z]\d{2}[a-z])/i, '');
-      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').trim().toLowerCase().replace(/[\s.\-]/g, '');
-      const invKey = code ? (v.type + '|' + party + '|' + serial + '|' + code + '|' + String(v.docDate || '').slice(0, 4)) : '';
+      const party = String(v.sellerMst || v.taxCode || v.party || v.partner || '').normalize('NFC').trim().toLowerCase().replace(/[\s.\-]/g, '');
+      const invKey = code ? (JSON.stringify([v.type,party,serial,code,v.docDate.slice(0,4)])) : '';
       if (invKey && seenInv.has(invKey)) {
         dupCount += 1;
         dupVat += vatAmt;
@@ -150,9 +152,9 @@ async function loadAccountingSnapshot(env, account) {
       }
     }
   
-    return {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount};
+    return {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount,transition8Count};
   }
-  const {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount}=periodVat(vouchers.filter(v=>!isIsoDateTg(v.docDate)||inPeriod(v.docDate)));
+  const {vatIn,vatOut,dupCount,dupVat,dupItems,cashRiskCount,vatAtRisk,cashRiskItems,pendingPayCount,pendingPayVat,pendingPayItems,invalidVoucherCount,transition8Count}=periodVat(vouchers.filter(v=>!isIsoDateTg(v.docDate)||inPeriod(v.docDate)));
 
   let revenue = 0, expenses = 0, unbalancedCount = 0;
   let totalDebit = 0, totalCredit = 0, invalidEntryCount=0, entryCount=0;
@@ -223,7 +225,7 @@ async function loadAccountingSnapshot(env, account) {
     totalDebit: totalDebit/100,
     totalCredit: totalCredit/100,
     unbalancedCount,
-    invalidVoucherCount,
+    invalidVoucherCount,transition8Count,
     vatIn, vatOut,
     vatPayable: vatBalance > 0 ? vatBalance : 0,
     vatCredit: vatBalance < 0 ? -vatBalance : 0,
@@ -237,6 +239,9 @@ function accKeyboard() {
     [btn('📒 Tổng quan KT', 'accounting'), btn('🤖 Hỏi AI', 'ai_help')],
     menuRow(),
   ]};
+}
+function appendVatTransition(lines,s){
+  if(s.transition8Count)lines.push('⚠️ '+s.transition8Count+' hóa đơn 8% từ 25–31/12/2026. Đối chiếu ngày giao dịch, điều chỉnh và hiệu lực giảm thuế trước khi kê khai.');
 }
 async function accountingSummaryScreen(env, account) {
   const s = await loadAccountingSnapshot(env, account);
@@ -262,6 +267,7 @@ async function accountingSummaryScreen(env, account) {
   ];
   if (!s.entryCount) lines.splice(4,3,'Chưa có bút toán đã ghi trong kỳ. Chưa đủ dữ liệu tính kết quả kinh doanh.');
   if(s.invalidEntryCount)lines.push('⚠️ '+s.invalidEntryCount+' bút toán sai ngày hoặc dòng hạch toán đã loại. Cần kiểm tra sổ.');
+  appendVatTransition(lines,s);
   if(s.invalidVoucherCount)lines.push('⚠️ '+s.invalidVoucherCount+' chứng từ không hợp lệ. Kiểm tra ngày, số tiền và thuế suất.');
   if(s.pendingPayCount)lines.push('⚠️ '+s.pendingPayCount+' hóa đơn chờ xác nhận thanh toán, VAT '+fmtVndTg(s.pendingPayVat));
   if (!s.entryCount && !s.voucherCount) return {text:[...lines.slice(0,5),...lines.slice(8)].join('\n'),keyboard:accKeyboard()};
@@ -288,6 +294,7 @@ async function accountingTaxScreen(env, account) {
     `• Chờ xác nhận thanh toán: ${s.pendingPayCount} HĐ · VAT ${fmtVndTg(s.pendingPayVat)}`,
     `• HĐ mua trả tiền mặt (kể cả gộp ngày): <b>${s.cashRiskCount}</b> (VAT rủi ro: <b>${fmtVndTg(s.vatAtRisk)}</b>)`,
   ];
+  appendVatTransition(lines,s);
   if(s.invalidVoucherCount)lines.push('⚠️ Đã loại '+s.invalidVoucherCount+' chứng từ không hợp lệ. Đối chiếu trước khi kê khai.');
   if (s.cashRiskItems.length) {
     lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
