@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.39', async () => {
+test('health trả phiên bản 2.4.40', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.39');
+  assert.equal(r.data.version, '2.4.40');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -897,9 +897,9 @@ for(const [label,rows,expected] of [
  for(const [k,v] of Object.entries(expected))assert.equal(s[k],v,k);
 });
 
-async function snapshot40(journalEntries=[],vouchers=[]){
+async function snapshot40(journalEntries=[],vouchers=[],periodStart="2026-12-01",periodEnd="2026-12-31"){
  const h=createHarness(),{token,user}=await h.bootstrapAndLogin();
- const book={periodStart:'2026-12-01',periodEnd:'2026-12-31',journalEntries,vouchers};
+ const book={periodStart,periodEnd,journalEntries,vouchers};
  const data={activeWorkspaceId:'default',states:{default:book}};
  assert.equal((await h.call('POST','/api/sync/push',{token,body:{items:[{store:'app_state',id:'accounting_state_v1',data}]}})).data.upserted,1);
  return {tax:(await helpers.accountingTaxScreen(h.env,user)).text,summary:(await helpers.accountingSummaryScreen(h.env,user)).text,check:(await helpers.accountingCheckScreen(h.env,user)).text,s:await helpers.loadAccountingSnapshot(h.env,user)};
@@ -1338,4 +1338,14 @@ test('2.4.39 · tệp thường không thể xác nhận thay cho bản sao kế
  const upload=name=>h.call('POST','/api/files/upload',{token,body:{name,contentType:'application/json',base64:Buffer.from('{"x":1}').toString('base64')}});
  assert.equal((await upload('test.json')).status,201);
  assert.equal((await upload('accounting_ws.json')).status,409);
+});
+
+test('GTGT Telegram · gộp ngày, khử trùng và chuyển kỳ qua 01/07/2025',async()=>{
+ const input=(docDate,docNo,amount)=>({...input41,party:'ABC',docNo,docDate,amount,paymentMethod:'TM'});
+ const rows=[input('2025-06-30','1',11000000),input('2025-07-01','2',3300000),
+  input('2025-07-01','3',3300000),input('2025-07-01','03',3300000)];
+ const june=(await snapshot40([],rows,'2025-06-01','2025-06-30')).s;
+ const july=(await snapshot40([],rows,'2025-07-01','2025-07-31')).s;
+ assert.deepEqual([june.vatIn,june.vatAtRisk,june.vatCredit],[1000000,0,1000000]);
+ assert.deepEqual([july.vatIn,july.vatAtRisk,july.vatCredit,july.cashRiskCount],[0,600000,1000000,2]);
 });
