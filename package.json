@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node script/build.mjs",
-    "test": "node script/build.mjs --check && node --test test/api.test.mjs"
+    "test": "node script/build.mjs --check && node audit-rules.mjs --test-api"
   },
   "devDependencies": {
     "sql.js": "1.13.0"

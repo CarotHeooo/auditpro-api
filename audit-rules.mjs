@@ -1,5 +1,6 @@
 // AuditPro • AP01–AP09. This is a build-time guard, never served by the app.
 import {readFileSync,existsSync,readdirSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=fileURLToPath(new URL('./',import.meta.url));
@@ -37,12 +38,39 @@ export function checkRules(role){
     const source=read(file);
     for(const marker of markers)if(!source.includes(marker))fail(file+' thiếu '+marker+'. Xác minh quy tắc hoặc ca thử tương đương.');
   }
+  if(fe){
+    const runner=read('quality/run.mjs');
+    for(const file of ['accounting.test.mjs','director.test.mjs','static.test.mjs','quality/contracts.test.mjs']){
+      if(!runner.includes(file)||!read(file).trim())fail('Thiếu bộ kiểm thử '+file);
+    }
+    if(!runner.includes('runSuite('))fail('Thiếu kiểm tra số ca thực chạy.');
+  }
   if(!fe){
     const pkg=JSON.parse(read('package.json'));
-    if(pkg.scripts.test!=='node script/build.mjs --check && node --test test/api.test.mjs')fail('Kiểm tra npm test và đường dẫn bộ thử API.');
+    if(pkg.scripts.test!=='node script/build.mjs --check && node audit-rules.mjs --test-api')fail('Kiểm tra npm test và đường dẫn bộ thử API.');
     for(const file of readdirSync(root)){
       if(/^\d\d[a-z]?-.+\.js$/.test(file))fail('Kiểm tra vị trí src/'+file);
     }
   }
   console.log('AuditPro '+role+' · AP01–AP09 và cấu trúc nguồn OK');
+}
+
+// Use Node's final TAP totals, not a count of 'test(' strings in the source.
+// The documented floor may increase. Skipped and unfinished tests are not passes.
+export function runSuite(file,minimum,cwd=root,env=process.env){
+  const result=spawnSync(process.execPath,['--test-reporter=tap',file],{
+    cwd,env,encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:16*1024*1024
+  });
+  if(result.error)throw result.error;
+  const output=result.stdout||'';
+  process.stdout.write(output);
+  const totals=Object.fromEntries([...output.matchAll(/^# (tests|pass|fail|skipped|cancelled|todo) (\d+)\r?$/gm)]
+    .map(([,key,n])=>[key,Number(n)]));
+  if(result.status!==0||!(totals.pass>=minimum)||totals.tests!==totals.pass||
+      ['fail','skipped','cancelled','todo'].some(key=>totals[key]!==0))
+    fail(file+' cần ít nhất '+minimum+' ca đạt, không bỏ qua. Kết quả '+JSON.stringify(totals));
+}
+if(process.argv[2]==='--test-api' && process.argv[1]===fileURLToPath(import.meta.url)){
+  checkRules('BE');
+  runSuite('test/api.test.mjs',120);
 }

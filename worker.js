@@ -1,13 +1,13 @@
 // AuditPro · Đọc AGENTS.md trước khi sửa. AP05–06 · Quyền, khóa kỳ, độ tin cậy AI và đồng bộ. Sửa src/*.js rồi npm run build.
 // Repo: CarotHeooo/auditpro-api | File: worker.js
-// AuditPro Backend v2.4.39 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
+// AuditPro Backend v2.4.40 — Security Hardened (Bao mat #4-#11), tai khoan do admin tao.
 // Du lieu Cloudflare D1/R2 tach rieng theo account_id. Admin khong doc du lieu user khac.
 // Bien Cloudflare: AUTH_TOKEN, ALLOWED_ORIGIN, TELEGRAM_BOT_TOKEN,
 // TELEGRAM_WEBHOOK_SECRET (BAT BUOC), APP_URL (tuy chon).
 // AUTH_TOKEN chi dung mot lan de tao admin dau tien va thao tac webhook ky thuat.
 // KHONG ghi token vao file nay / wrangler.toml (repo Public).
 
-const VERSION = '2.4.39';
+const VERSION = '2.4.40';
 const ALLOWED_STORES = new Set([
   'audits', 'findings', 'documents', 'logs', 'risk_universe',
   'annual_plan', 'reviews', 'samples', 'rcm', 'employees',
@@ -1192,6 +1192,11 @@ function fmtVndTg(n) {
 function isIsoDateTg(s) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10)===s;
 }
+// Đồng bộ với AuditInput.vatCashLimit, giá gồm VAT theo ngày hóa đơn.
+function vatCashLimitTg(day){
+  if(!isIsoDateTg(day))return null;
+  return day<'2025-07-01'?20000000:5000000;
+}
 async function loadAccountingSnapshot(env, account) {
   const row = await env.DB.prepare(
     "SELECT data, updated_at FROM records WHERE account_id = ? AND store = 'app_state' AND id = 'accounting_state_v1' AND deleted = 0 LIMIT 1"
@@ -1327,12 +1332,13 @@ async function loadAccountingSnapshot(env, account) {
     }
     for(const {v,amt,pay,vatAmt} of validInputsForAgg){
       const cash=isCashMethodTg(pay),dayTotal=dayCashTotals.get(normSellerDayTg(v))||0;
-      const grouped=cash&&dayTotal>=5000000;
-      if(!vatAmt||isBankMethodTg(pay)||(!grouped&&amt<5000000)){vatIn+=vatAmt;continue;}
+      const limit=vatCashLimitTg(v.docDate);
+      const grouped=cash&&dayTotal>=limit;
+      if(!vatAmt||isBankMethodTg(pay)||(!grouped&&amt<limit)){vatIn+=vatAmt;continue;}
       const id=v.code||v.docNo||v.id;
       if(cash){
         cashRiskCount++;vatAtRisk+=vatAmt;
-        if(cashRiskItems.length<5)cashRiskItems.push(`${id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)}${amt<5000000?', gộp ngày '+fmtVndTg(dayTotal):''})`);
+        if(cashRiskItems.length<5)cashRiskItems.push(`${id} (${fmtVndTg(amt)}, VAT ${fmtVndTg(vatAmt)}${amt<limit?', gộp ngày '+fmtVndTg(dayTotal):''})`);
       }else{
         pendingPayCount++;pendingPayVat+=vatAmt;
         if(pendingPayItems.length<5)pendingPayItems.push(`${id} (${fmtVndTg(amt)} - chờ xác nhận TT)`);
@@ -1459,7 +1465,7 @@ async function accountingSummaryScreen(env, account) {
   if(s.pendingPayCount)lines.push('⚠️ '+s.pendingPayCount+' hóa đơn chờ xác nhận thanh toán, VAT '+fmtVndTg(s.pendingPayVat));
   if (!s.entryCount && !s.voucherCount) return {text:[...lines.slice(0,5),...lines.slice(8)].join('\n'),keyboard:accKeyboard()};
   if (s.cashRiskCount || s.dupCount || s.unbalancedCount) {
-    lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ ≥5tr TM • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
+    lines.push('', `⚠️ Cờ cảnh báo: ${s.cashRiskCount} HĐ tiền mặt cần kiểm tra • ${s.dupCount} nghi trùng • ${s.unbalancedCount} BT lệch Nợ/Có`);
   } else if(!s.invalidEntryCount&&!s.invalidVoucherCount&&!s.pendingPayCount){
     lines.push('', '✅ Chưa phát hiện cờ cảnh báo lớn trong kỳ.');
   }
@@ -1484,7 +1490,7 @@ async function accountingTaxScreen(env, account) {
   appendVatTransition(lines,s);
   if(s.invalidVoucherCount)lines.push('⚠️ Đã loại '+s.invalidVoucherCount+' chứng từ không hợp lệ. Đối chiếu trước khi kê khai.');
   if (s.cashRiskItems.length) {
-    lines.push('', '<b>HĐ ≥5tr cần bổ sung chứng từ CK:</b>');
+    lines.push('', '<b>HĐ cần đối chiếu chứng từ thanh toán:</b>');
     s.cashRiskItems.forEach((x) => lines.push('– ' + esc(x)));
   }
   if (s.dupItems.length) {
@@ -1554,7 +1560,7 @@ async function aiScreen(env, account, question) {
         `DT=${fmtVndTg(accSnap.revenue)}, CP=${fmtVndTg(accSnap.expenses)}, LN=${fmtVndTg(accSnap.profit)}, ` +
         `VAT vào=${fmtVndTg(accSnap.vatIn)}, VAT ra=${fmtVndTg(accSnap.vatOut)}, ` +
         `nghi trùng=${accSnap.dupCount} (VAT loại trừ=${fmtVndTg(accSnap.dupVat)}), ` +
-        `HĐ>=5tr TM=${accSnap.cashRiskCount} (VAT rủi ro=${fmtVndTg(accSnap.vatAtRisk)}), ` +
+        `HĐ tiền mặt cần kiểm tra=${accSnap.cashRiskCount} (VAT rủi ro=${fmtVndTg(accSnap.vatAtRisk)}), ` +
         `BT lệch=${accSnap.unbalancedCount}.`
       );
     }
