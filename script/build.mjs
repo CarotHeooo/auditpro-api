@@ -10,10 +10,24 @@ const old=new Set(['00-entry-auth.js','01-telegram.js','02-backup.js','03-sync.j
 const required=[
   '00-config.js','10-http-security.js','20-database.js','30-ratelimit-session.js',
   '40-upload-validation.js','50-telegram-api.js','60-telegram-screens.js',
-  '70-telegram-accounting.js','80-telegram-webhook.js','90-auth-admin.js',
+  '69-shared-formulas.js','70-telegram-accounting.js','80-telegram-webhook.js','90-auth-admin.js',
   '94-approvals.js','95-ai-providers.js','96-file-locks.js','97-legal-watch.js',
   '98-journal-blocks.js','99-router.js'
 ];
+// Explicit sync only. Standalone CI builds the committed snapshot without network or FE.
+const sources=['Kiemtoan-main','Kiemtoan'].map(n=>new URL('../'+n+'/js-input-rules.js',root)).filter(x=>existsSync(x));
+const sync=process.argv.includes('--sync-formulas');
+if(sync&&process.argv.includes('--check'))throw Error('Không đồng bộ khi đang kiểm tra.');
+if(sync||sources.length){
+  if(sources.length!==1)throw Error('Cần đúng một kho Kiemtoan hoặc Kiemtoan-main bên cạnh API.');
+  const source=readFileSync(sources[0],'utf8').replace(/\r\n/g,'\n');
+  if(!source.includes('function taxSummary(state)'))throw Error('Thiếu bộ công thức chung.');
+  const file=new URL('src/69-shared-formulas.js',root);
+  const snapshot='// GENERATED from Kiemtoan/js-input-rules.js. Do not edit.\n'+source;
+  if(sync)writeFileSync(file,snapshot);
+  else if(!existsSync(file)||readFileSync(file,'utf8').replace(/\r\n/g,'\n')!==snapshot)
+    throw Error('Công thức FE và API lệch nhau. Đối chiếu nguồn rồi chạy npm run build -- --sync-formulas.');
+}
 const names=readdirSync(new URL('src/',root)).filter(f=>f.endsWith('.js')&&!old.has(f)).sort();
 const files=new Map(names.map(name=>[name,readFileSync(new URL('src/'+name,root),'utf8')]));
 const missing=required.filter(f=>!files.get(f)?.trim());
