@@ -115,11 +115,11 @@ function createHarness(extraEnv = {}) {
   return { env, DB, FILES, call, bootstrapAndLogin };
 }
 
-test('health trả phiên bản 2.4.40', async () => {
+test('health trả phiên bản 2.4.43', async () => {
   const h = createHarness();
   const r = await h.call('GET', '/health');
   assert.equal(r.status, 200);
-  assert.equal(r.data.version, '2.4.40');
+  assert.equal(r.data.version, '2.4.43');
 });
 
 test('chặn khi chưa đăng nhập', async () => {
@@ -883,6 +883,7 @@ test('Locked months preserve existing journal lines, vouchers and period totals 
 
 for(const [label,rows,expected] of [
  ['Tiền mặt kỳ trước',[{docDate:'2026-11-01',paymentMethod:'TM'}],{vatCredit:0}],
+ ['Làm tròn đúng nửa đồng, thuế suất mô phỏng',[{type:'Hóa đơn đầu ra',amount:5500,vatIncluded:false,vatRate:0.7}],{vatOut:39}],
  ['Thuế suất chưa hỗ trợ',[{vatRate:12}],{vatIn:0}],
  ['Trả lại hàng mua',[{},{type:'Hàng mua trả lại'}],{vatIn:0}],
  ['Giá chưa VAT',[{amount:4800000,vatIncluded:false,paymentMethod:'1111'}],{vatAtRisk:480000}],
